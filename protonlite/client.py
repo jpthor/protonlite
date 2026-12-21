@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import datetime
+import hashlib
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +25,16 @@ from .api import _CODE_OK, ProtonAPI, Session, read_session, write_session
 from .crypto import KeyBundle
 from .errors import MailboxPasswordRequired, ProtonError, SessionExpired
 from .send import SCHEME_CLEAR, SCHEME_INTERNAL, SESSION_KEY_ALGORITHM
+
+def _snapshot(raw: dict) -> str:
+    """Detect a changed record before writing. This is a local comparison, not an HTTP ETag."""
+    return hashlib.sha256(json.dumps(raw, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _check_snapshot(raw, ident, expected):
+    if expected and (raw.get("ID") != ident or _snapshot(raw) != expected):
+        raise ProtonError("Record changed. Review it again.")
+
 
 # Proton's system labels, by the names a person would use.
 SYSTEM_LABELS = {
@@ -766,6 +778,13 @@ class ProtonMail:
                 continue
         return None
 
+    def review_event(self, calendar_id: str, event_id: str):
+        """Read the stored event, including the unexpanded recurrence fields."""
+        raw = self._raw_event(calendar_id, event_id)
+        if raw.get("ID") != event_id:
+            raise ProtonError("Unexpected event.")
+        return _calendar.decrypt_event(raw, self._calendar_keyring(calendar_id)), _snapshot(raw)
+
     def update_event(
         self,
         calendar_id: str,
@@ -777,6 +796,7 @@ class ProtonMail:
         location: str | None = None,
         description: str | None = None,
         notify_minutes: "int | None | str" = "keep",
+        expected_snapshot: str = "",
     ) -> dict[str, Any]:
         """Edit an event's own fields, keeping anything not passed.
 
@@ -787,6 +807,7 @@ class ProtonMail:
 
         raw = self._raw_event(calendar_id, event_id)
         bundle = self._calendar_keyring(calendar_id)
+        _check_snapshot(raw, event_id, expected_snapshot)
         clear_card, private_card = _calendar.editable_cards(raw, bundle)
         uid = clear_card.values("UID")[0]
         sequence = int((clear_card.values("SEQUENCE") or ["0"])[0])
@@ -1014,23 +1035,26 @@ class ProtonMail:
                 return created["ID"]
         raise ProtonError(f"the calendar did not accept the invitation ({payload.get('Responses')})")
 
-    def delete_event(self, calendar_id: str, event_id: str) -> bool:
+    def delete_event(self, calendar_id: str, event_id: str, *, expected_snapshot: str = "") -> bool:
         """Delete one event. Returns True when the calendar accepted it."""
         calendar = next((c for c in self.list_calendars() if c["ID"] == calendar_id), None)
         if calendar is None:
             raise ProtonError(f"unknown calendar {calendar_id}")
+        if expected_snapshot:
+            _check_snapshot(self._raw_event(calendar_id, event_id), event_id, expected_snapshot)
         member_id = calendar["Members"][0]["ID"]
         payload = self.api.put(
             f"/calendar/v1/{calendar_id}/events/sync",
             json_body={"MemberID": member_id, "Events": [{"ID": event_id, "DeletionReason": 0}]},
             accept_multiple=True,
         )
-        return payload.get("Code") in (_CODE_OK, 1001)
+        return (payload.get("Code") in (_CODE_OK, 1001)
+                and self._batch_ok(payload, int(payload.get("Code") == _CODE_OK)) == 1)
 
-    # -- drive (read) -----------------------------------------------------
+    # -- drive -----------------------------------------------------
 
     def drive(self) -> "_drive.DriveReader":
-        """A read-only view of this account's Proton Drive."""
+        """A Drive client for this account's Proton Drive."""
         return _drive.DriveReader(self)
 
     # -- contacts (read) --------------------------------------------------
@@ -1062,6 +1086,19 @@ class ProtonMail:
         """One contact's full details, with its vCard decrypted and parsed."""
         raw = self.api.get(f"/contacts/v4/contacts/{contact_id}")["Contact"]
         return _contacts.read_contact(raw, self._user_keys())
+
+    def review_contact(self, contact_id: str):
+        raw = self.api.get(f"/contacts/v4/contacts/{contact_id}")["Contact"]
+        if raw.get("ID") != contact_id:
+            raise ProtonError("Unexpected contact.")
+        return _contacts.read_contact(raw, self._user_keys(), strict=True), _snapshot(raw)
+
+    def remove_contact(self, contact_id: str, *, expected_snapshot: str) -> bool:
+        if not expected_snapshot:
+            raise ProtonError("Review the contact first.")
+        raw = self.api.get(f"/contacts/v4/contacts/{contact_id}")["Contact"]
+        _check_snapshot(raw, contact_id, expected_snapshot)
+        return self.delete_contacts([contact_id]) == 1
 
     def create_contact(
         self,
@@ -1103,9 +1140,11 @@ class ProtonMail:
         org: str | None = None,
         title: str | None = None,
         note: str | None = None,
+        expected_snapshot: str = "",
     ) -> str:
         """Edit a contact, keeping fields that are not passed."""
         raw = self.api.get(f"/contacts/v4/contacts/{contact_id}")["Contact"]
+        _check_snapshot(raw, contact_id, expected_snapshot)
         signed_vcard, private_vcard = _contacts.edit_cards(
             raw, self._user_keys(), name=name, emails=emails, phones=phones,
             org=org, title=title, note=note,

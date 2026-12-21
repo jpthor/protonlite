@@ -168,7 +168,7 @@ def make_cards(signed_vcard: str, private_vcard: str | None, user_bundle) -> lis
     return cards
 
 
-def read_contact(raw: dict, user_bundles) -> Contact:
+def read_contact(raw: dict, user_bundles, *, strict=False) -> Contact:
     """Decrypt a contact's cards and merge the vCard fields into one Contact."""
     user_bundles = list(user_bundles)
     contact = Contact(id=raw.get("ID", ""), name=raw.get("Name", ""))
@@ -178,6 +178,8 @@ def read_contact(raw: dict, user_bundles) -> Contact:
             try:
                 data = crypto.decrypt_text(data, user_bundles, textual=True)
             except ProtonError:
+                if strict:
+                    raise
                 continue
         fields = parse_vcard(data)
         if fields.get("name"):

@@ -8,3 +8,7 @@ This branch tracks [upstream 0.4.0](https://github.com/Maytrella007/protonlite/t
 - Whole-folder deletion is disabled. Provider revision identifiers are useful for reviewing downloads but do not supply atomic write preconditions. Use the original provider for conditional changes. This SDK has write APIs and is not an agent permission boundary.
 
 Run `python -m pytest -q` with dependencies installed. The offline GPG test uses its own temporary keyring and skips when GnuPG is absent. The tests exercise generated requests, not live provider behavior.
+
+## Read-write testing
+
+Version 0.4.0+jpthor.2 adds review snapshots for contact and calendar changes. Pass the returned snapshot to update or delete the reviewed record. Drive rename and trash can pin the link and active revision at resolution. These checks catch changes visible on the final read. Concurrent edits after that read remain possible. VultiMail keeps its original conditional operations available in hybrid mode.

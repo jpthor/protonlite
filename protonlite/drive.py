@@ -185,9 +185,18 @@ class DriveReader:
         }
         return self.api.post(f"/drive/shares/{share_id}/folders", json_body=req)["Folder"]["ID"]
 
-    def trash(self, path: str) -> str:
+    @staticmethod
+    def _check_file(child, expected_link, expected_revision):
+        if expected_link or expected_revision:
+            revision = ((child.get("FileProperties") or {}).get("ActiveRevision") or {}).get("ID")
+            if (not expected_link or not expected_revision or child.get("Type") != LINK_FILE
+                    or child.get("LinkID") != expected_link or revision != expected_revision):
+                raise ProtonError("Drive file changed. Review it again.")
+
+    def trash(self, path: str, *, expected_link="", expected_revision="") -> str:
         """Move a file or folder to Drive's trash (recoverable). Returns its name."""
         share_id, parent_link, _node, child = self._resolve_parent_child(path)
+        self._check_file(child, expected_link, expected_revision)
         payload = self.api.post(
             f"/drive/shares/{share_id}/folders/{parent_link['LinkID']}/trash_multiple",
             json_body={"LinkIDs": [child["LinkID"]]},
@@ -239,9 +248,10 @@ class DriveReader:
         )
         return child["LinkID"]
 
-    def rename(self, path: str, new_name: str) -> str:
+    def rename(self, path: str, new_name: str, *, expected_link="", expected_revision="") -> str:
         """Rename a file or folder in place (same parent)."""
         share_id, parent_link, parent_node, child = self._resolve_parent_child(path)
+        self._check_file(child, expected_link, expected_revision)
         addr, email = self._address()
         parent_hash_key = self._hash_key(parent_link, parent_node)
         req = {

@@ -140,3 +140,30 @@ def test_gpg_roundtrip(tmp_path):
         api.write_session(fixture, path)
         assert b"private-fixture" not in path.read_bytes()
         assert api.read_session(path) == fixture
+
+
+def test_stale_records_do_not_write():
+    client = ProtonMail(Mock())
+    client.api.get.return_value = {"Contact": {"ID": "c", "Cards": []}}
+    with patch.object(client, "_user_keys", return_value=[]):
+        _, snapshot = client.review_contact("c")
+        client.api.get.return_value["Contact"]["Name"] = "changed"
+        with pytest.raises(ProtonError):
+            client.update_contact("c", name="update", expected_snapshot=snapshot)
+        with pytest.raises(ProtonError):
+            client.remove_contact("c", expected_snapshot=snapshot)
+    with (patch.object(client, "_raw_event", return_value={"ID":"e"}),
+          patch.object(client, "_calendar_keyring", return_value=None),
+          patch.object(client, "list_calendars", return_value=[{"ID": "cal"}])):
+        with pytest.raises(ProtonError):
+            client.update_event("cal", "e", summary="changed", expected_snapshot="stale")
+        with pytest.raises(ProtonError):
+            client.delete_event("cal", "e", expected_snapshot="stale")
+    drive = client.drive()
+    with patch.object(drive, "_resolve_parent_child", return_value=("s", {}, None, {"Type": 2, "LinkID":"new"})):
+        with pytest.raises(ProtonError):
+            drive.rename("file", "other", expected_link="old", expected_revision="rev")
+        with pytest.raises(ProtonError):
+            drive.trash("file", expected_link="old", expected_revision="rev")
+    client.api.put.assert_not_called()
+    client.api.post.assert_not_called()
