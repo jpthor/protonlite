@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import datetime
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,7 +18,7 @@ from . import (
     send as _send,
     srp,
 )
-from .accounts import Account, AccountStore, default_root
+from .accounts import AccountStore, default_root
 from .api import _CODE_OK, ProtonAPI, Session, read_session, write_session
 from .crypto import KeyBundle
 from .errors import MailboxPasswordRequired, ProtonError, SessionExpired
@@ -522,16 +523,8 @@ class ProtonMail:
         return self._batch_ok(payload, len(ids))
 
     def empty_folder(self, label: str) -> None:
-        """Permanently delete everything in a system folder (Trash or Spam).
-
-        This is the "Empty trash" button: it clears the whole folder in one
-        call and cannot be undone. Proton only allows it for Trash and Spam,
-        not for custom folders or the inbox.
-        """
-        label_id = SYSTEM_LABELS.get(label, label)
-        if label_id not in (SYSTEM_LABELS["trash"], SYSTEM_LABELS["spam"]):
-            raise ProtonError("only Trash and Spam can be emptied")
-        self.api.delete("/mail/v4/messages/empty", params={"LabelID": label_id})
+        """Unconditional folder deletion cannot honor reviewed IDs or label changes."""
+        raise ProtonError("Whole-folder deletion is disabled. Use VultiMail's reviewed Bridge cleanup.")
 
     def storage(self) -> dict[str, Any]:
         """The account's storage usage, in bytes.
@@ -657,11 +650,11 @@ class ProtonMail:
         calendar = next((c for c in self.list_calendars() if c["ID"] == calendar_id), None)
         if calendar is None:
             raise ProtonError(f"unknown calendar {calendar_id}")
-        member_id = calendar["Members"][0]["ID"]
         mine = {a["ID"] for a in self.addresses()}
         member = next((m for m in calendar["Members"] if m.get("AddressID") in mine), None)
         if member is None:
             raise ProtonError("no member of this calendar matches a signed-in address")
+        member_id = member["ID"]
         organizer_email = from_address or member["Email"]
         signer = self._keys_for_address(member["AddressID"])[0]
         cal_key = self._calendar_keyring(calendar_id).armored
@@ -791,24 +784,13 @@ class ProtonMail:
         packet) and bumps SEQUENCE only when the time changes, matching Proton.
         """
         import datetime as dt
-        import re
 
         raw = self._raw_event(calendar_id, event_id)
         bundle = self._calendar_keyring(calendar_id)
+        clear_card, private_card = _calendar.editable_cards(raw, bundle)
+        uid = clear_card.values("UID")[0]
+        sequence = int((clear_card.values("SEQUENCE") or ["0"])[0])
         current = _calendar.decrypt_event(raw, bundle)
-
-        uid, sequence = "", 0
-        for card in raw.get("SharedEvents", []):
-            if card.get("Type") in (0, 2):
-                data = card.get("Data", "")
-                m = re.search(r"UID:(.+)", data)
-                if m:
-                    uid = m.group(1).strip()
-                s = re.search(r"SEQUENCE:(\d+)", data)
-                if s:
-                    sequence = int(s.group(1))
-        if not uid or not raw.get("SharedKeyPacket"):
-            raise ProtonError("this event cannot be edited (missing UID or key packet)")
         session_key = _calendar.recover_session_key(raw["SharedKeyPacket"], bundle)
 
         new_summary = current.title if summary is None else summary
@@ -820,12 +802,11 @@ class ProtonMail:
             sequence += 1
 
         calendar = next(c for c in self.list_calendars() if c["ID"] == calendar_id)
-        member_id = calendar["Members"][0]["ID"]
         mine = {a["ID"] for a in self.addresses()}
         member = next((m for m in calendar["Members"] if m.get("AddressID") in mine), None)
         if member is None:
             raise ProtonError("no member of this calendar matches a signed-in address")
-        organizer_email = member["Email"]
+        member_id = member["ID"]
         signer = self._keys_for_address(member["AddressID"])[0]
         cal_key = bundle.armored
 
@@ -833,21 +814,27 @@ class ProtonMail:
             return d.astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
         dtstamp = ical(dt.datetime.now(dt.timezone.utc))
-        clear = _calendar.vevent(
-            uid,
-            [
-                ("DTSTAMP", dtstamp),
-                ("DTSTART", ical(new_start)),
-                ("DTEND", ical(new_end)),
-                ("SEQUENCE", str(sequence)),
-                (f"ORGANIZER;CN={organizer_email}", f"mailto:{organizer_email}"),
-            ],
-        )
+        clear_card.set("DTSTAMP", [dtstamp])
+        if start is not None or end is not None:
+            if current.full_day or current.rrule or current.recurrence_id is not None:
+                raise ProtonError("Changing all-day or series times requires a calendar-aware editor.")
+            if new_start.tzinfo is None or new_end.tzinfo is None or new_end <= new_start:
+                raise ProtonError("Expected an increasing timezone-aware time range.")
+            if clear_card.values("DURATION") or clear_card.values("RRULE"):
+                raise ProtonError("Unsupported timing rule.")
+            clear_card.set("SEQUENCE", [str(sequence)])
+            if start is not None:
+                clear_card.set("DTSTART", [ical(start)], reset_params=True)
+            if end is not None:
+                clear_card.set("DTEND", [ical(end)], reset_params=True)
+        for key, value in (("SUMMARY", summary), ("LOCATION", location), ("DESCRIPTION", description)):
+            if value is not None:
+                if clear_card.values(key) or len(private_card.values(key)) > 1:
+                    raise ProtonError("Ambiguous event property.")
+                private_card.set(key, [_calendar._escape(value)])
+        clear = clear_card.render()
         clear_sig = _calendar.detached_signature(clear, signer)
-        enc = _calendar.vevent(
-            uid,
-            [("SUMMARY", new_summary), ("LOCATION", new_location), ("DESCRIPTION", new_description)],
-        )
+        enc = private_card.render()
         enc_data, enc_sig = _calendar.encrypt_card(enc, session_key, cal_key, signer=signer)
         event: dict[str, Any] = {
             "SharedEventContent": [
@@ -855,7 +842,7 @@ class ProtonMail:
                 {"Type": 3, "Data": enc_data, "Signature": enc_sig},
             ],
             "Permissions": 1,
-            "Color": None,
+            "Color": raw.get("Color"),
         }
         if notify_minutes != "keep":
             event["Notifications"] = (
@@ -942,11 +929,11 @@ class ProtonMail:
         bundle = self._calendar_keyring(calendar_id)
         cal_key = bundle.armored
         calendar = next(c for c in self.list_calendars() if c["ID"] == calendar_id)
-        member_id = calendar["Members"][0]["ID"]
         mine = {a["ID"] for a in self.addresses()}
         member = next((m for m in calendar["Members"] if m.get("AddressID") in mine), None)
         if member is None:
             raise ProtonError("no member of this calendar matches a signed-in address")
+        member_id = member["ID"]
         my_email = member["Email"].lower()
         signer = self._keys_for_address(member["AddressID"])[0]
         uid = invite.get("uid")
@@ -1118,14 +1105,10 @@ class ProtonMail:
         note: str | None = None,
     ) -> str:
         """Edit a contact, keeping fields that are not passed."""
-        current = self.get_contact(contact_id)
-        signed_vcard, private_vcard = _contacts.build_contact_cards(
-            name=current.name if name is None else name,
-            emails=current.emails if emails is None else emails,
-            phones=current.phones if phones is None else phones,
-            org=current.org if org is None else org,
-            title=current.title if title is None else title,
-            note=current.note if note is None else note,
+        raw = self.api.get(f"/contacts/v4/contacts/{contact_id}")["Contact"]
+        signed_vcard, private_vcard = _contacts.edit_cards(
+            raw, self._user_keys(), name=name, emails=emails, phones=phones,
+            org=org, title=title, note=note,
         )
         cards = _contacts.make_cards(signed_vcard, private_vcard, self._user_keys()[0])
         self.api.put(f"/contacts/v4/contacts/{contact_id}", json_body={"Cards": cards})
@@ -1154,9 +1137,13 @@ class ProtonMail:
         name: str | None = None,
         attachment_id: str | None = None,
         index: int | None = None,
+        size_limit: int = 0,
+        required_label: str | None = None,
     ) -> tuple[str, str, bytes]:
         """Download and decrypt one attachment. Returns (name, mime, bytes)."""
         raw = self.api.get(f"/mail/v4/messages/{message_id}")["Message"]
+        if required_label is not None and required_label not in raw.get("LabelIDs", []):
+            raise ProtonError("Message no longer in selected folder.")
         atts = raw.get("Attachments") or []
         if not atts:
             raise ProtonError("that message has no attachments")
@@ -1175,11 +1162,16 @@ class ProtonMail:
                 raise ProtonError(f"index {index} is out of range (1..{len(atts)})")
         if chosen is None:
             raise ProtonError("no attachment matched")
-        enc = self.api.get_bytes(f"/mail/v4/attachments/{chosen['ID']}")
+        if size_limit and int(chosen.get("Size") or 0) > size_limit:
+            raise ProtonError("Attachment exceeds limit.")
+        enc = self.api.get_bytes(f"/mail/v4/attachments/{chosen['ID']}",
+                                 limit=size_limit + 65536 if size_limit else 0)
         key_packets = base64.b64decode(chosen["KeyPackets"])
         data = crypto.decrypt_attachment(
             key_packets, enc, self._decryption_keys(raw.get("AddressID", ""))
         )
+        if size_limit and len(data) > size_limit:
+            raise ProtonError("Attachment exceeds limit.")
         name_out = chosen.get("Name") or chosen["ID"]
         mime = chosen.get("MIMEType") or "application/octet-stream"
         return name_out, mime, data
@@ -1297,29 +1289,7 @@ class ProtonMail:
             draft_body["Action"] = 1 if reply_all else 0
         draft = self.api.post("/mail/v4/messages", json_body=draft_body)["Message"]
 
-        uploaded: list[tuple[str, bytes]] = []
-        for att in attachments or []:
-            amat = _send.build_attachment(
-                att["data"], address["Keys"][0]["PrivateKey"], signer=signer
-            )
-            info = self.api.post_multipart(
-                "/mail/v4/attachments",
-                data={
-                    "Filename": att["name"],
-                    "MessageID": draft["ID"],
-                    "MIMEType": att.get("mime") or "application/octet-stream",
-                    # An inline image carries a Content-ID the HTML body points
-                    # at with <img src="cid:...">; a plain file has neither.
-                    "ContentID": att.get("content_id") or "",
-                    "Disposition": "inline" if att.get("inline") else "attachment",
-                },
-                files={
-                    "KeyPackets": ("keypackets", amat.key_packets, "application/octet-stream"),
-                    "DataPacket": ("datapacket", amat.data_packet, "application/octet-stream"),
-                    "Signature": ("signature", amat.signature, "application/octet-stream"),
-                },
-            )
-            uploaded.append((info["Attachment"]["ID"], amat.session_key))
+        uploaded = self._upload_draft_attachments(draft, address, signer, attachments)
 
         internal, external = self._recipient_entries(material, recipients, uploaded)
         packages: list[dict[str, Any]] = []
@@ -1363,6 +1333,33 @@ class ProtonMail:
         sent = payload.get("Sent") or payload.get("Message") or draft
         return MessageSummary.from_api(sent)
 
+    def _upload_draft_attachments(self, draft, address, signer, attachments):
+        uploaded: list[tuple[str, bytes]] = []
+        for att in attachments or []:
+            amat = _send.build_attachment(
+                att["data"], address["Keys"][0]["PrivateKey"], signer=signer
+            )
+            info = self.api.post_multipart(
+                "/mail/v4/attachments",
+                data={
+                    "Filename": att["name"],
+                    "MessageID": draft["ID"],
+                    "MIMEType": att.get("mime") or "application/octet-stream",
+                    # An inline image carries a Content-ID the HTML body points
+                    # at with <img src="cid:...">; a plain file has neither.
+                    "ContentID": att.get("content_id") or "",
+                    "Disposition": "inline" if att.get("inline") else "attachment",
+                },
+                files={
+                    "KeyPackets": ("keypackets", amat.key_packets, "application/octet-stream"),
+                    "DataPacket": ("datapacket", amat.data_packet, "application/octet-stream"),
+                    "Signature": ("signature", amat.signature, "application/octet-stream"),
+                },
+            )
+            uploaded.append((info["Attachment"]["ID"], amat.session_key))
+
+        return uploaded
+
     def save_draft(
         self,
         *,
@@ -1375,6 +1372,7 @@ class ProtonMail:
         mime_type: str = "text/plain",
         parent_id: str = "",
         reply_all: bool = False,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> MessageSummary:
         """Save a draft in the account's Drafts folder without sending it.
 
@@ -1404,6 +1402,7 @@ class ProtonMail:
             draft_body["ParentID"] = parent_id
             draft_body["Action"] = 1 if reply_all else 0
         draft = self.api.post("/mail/v4/messages", json_body=draft_body)["Message"]
+        self._upload_draft_attachments(draft, address, signer, attachments)
         return MessageSummary.from_api(draft)
 
     def unread_count(self, label: str = "inbox") -> int:

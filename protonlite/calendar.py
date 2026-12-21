@@ -605,3 +605,25 @@ def calendar_keyring(client, calendar_id: str) -> KeyBundle:
         raise ProtonError("this calendar has no key to unlock")
     key = keys[0]
     return KeyBundle(id=key["ID"], armored=key["PrivateKey"], passphrase=calendar_pass)
+
+
+def editable_cards(raw, bundle):
+    """Open both halves strictly, preserving the original event representation."""
+    from .cardedit import Card
+
+    cards = {}
+    for row in raw["SharedEvents"]:
+        kind = row["Type"]
+        if kind not in (2, 3) or kind in cards:
+            raise ProtonError("Unsupported shared calendar card layout.")
+        data = row["Data"]
+        if kind == 3:
+            data = crypto.decrypt_attachment(
+                base64.b64decode(raw["SharedKeyPacket"]), base64.b64decode(data), [bundle]
+            ).decode("utf-8")
+        cards[kind] = Card(data, "VEVENT")
+    if set(cards) != {2, 3} or len(cards[2].values("UID")) != 1:
+        raise ProtonError("Missing event card or UID.")
+    if not cards[2].values("UID")[0] or cards[2].values("UID") != cards[3].values("UID"):
+        raise ProtonError("Conflicting event UIDs.")
+    return cards[2], cards[3]

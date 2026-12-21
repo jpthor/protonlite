@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
+import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +27,7 @@ import requests
 
 from . import srp
 from .errors import (
+    ProtonError,
     APIError,
     AuthError,
     HumanVerificationRequired,
@@ -94,24 +98,47 @@ class Session:
         )
 
 
+def _gpg(target: Path, data: bytes, encrypt: bool) -> bytes:
+    # Explicit recipient avoids re-encrypting a refreshed session to a different default key.
+    fingerprint = target.stem.rsplit(".", 1)[-1]
+    if not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", fingerprint):
+        raise ValueError("Use session.<full owner key fingerprint>.gpg")
+    args = ["gpg", "--no-options", "--batch", "--no-tty", "--output", "-"]
+    args += ["--recipient", fingerprint, "--encrypt"] if encrypt else ["--decrypt"]
+    result = subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=60, check=True)
+    if not result.stdout:
+        raise SessionExpired("Unable to open the protected session.")
+    return result.stdout
+
+
 def write_session(session: Session, path: str | os.PathLike[str]) -> None:
-    """Write the session with 0600 permissions, replacing any previous file atomically."""
+    """Write atomically. A .gpg target never persists plaintext, including during refresh."""
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(target.suffix + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    data = session.to_json().encode()
+    if target.suffix == ".gpg":
+        data = _gpg(target, data, True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent)
     try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(session.to_json())
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    os.replace(tmp, target)
-    os.chmod(target, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def read_session(path: str | os.PathLike[str]) -> Session:
-    return Session.from_json(Path(path).read_text())
+    target = Path(path)
+    if target.is_symlink() or (os.name == "posix" and
+            (target.stat().st_mode & 0o077 or target.stat().st_uid != os.getuid())):
+        raise SessionExpired("Use a private owner-only session file.")
+    data = target.read_bytes()
+    if target.suffix == ".gpg":
+        data = _gpg(target, data, False)
+    return Session.from_json(data.decode())
 
 
 def _offered_method(methods: list[str]) -> str:
@@ -198,7 +225,7 @@ class ProtonAPI:
 
         if response.status_code == 429:
             delay = int(response.headers.get("Retry-After", "5"))
-            if _retry and delay <= 30:
+            if _retry and method == "GET" and 0 <= delay <= 30:
                 time.sleep(delay)
                 return self.request(
                     method,
@@ -234,7 +261,7 @@ class ProtonAPI:
             raise AuthError("Proton rejected the username or password.")
         if response.status_code == 401 and authenticated:
             # The access token lasts a day; the refresh token outlives it.
-            if _retry and self.session.refresh_token:
+            if _retry and method == "GET" and self.session.refresh_token:
                 self.refresh()
                 return self.request(
                     method,
@@ -257,21 +284,22 @@ class ProtonAPI:
     def get(self, path: str, **kwargs: Any) -> dict[str, Any]:
         return self.request("GET", path, **kwargs)
 
-    def get_bytes(self, path: str, params: dict[str, Any] | None = None, *, _retry: bool = True) -> bytes:
-        """Fetch a raw, non-JSON body such as an attachment's encrypted data."""
-        response = self._http.request(
-            "GET",
-            f"{self.host}{path}",
-            params=params,
-            headers=self._auth_headers(),
-            timeout=self.timeout,
-        )
-        if response.status_code == 401 and _retry and self.session.refresh_token:
-            self.refresh()
-            return self.get_bytes(path, params, _retry=False)
-        if not response.ok:
-            raise APIError(response.status_code, None, response.text[:200])
-        return response.content
+    def get_bytes(self, path: str, params: dict[str, Any] | None = None, *,
+                  limit: int = 0, _retry: bool = True) -> bytes:
+        with self._http.request("GET", f"{self.host}{path}", params=params, stream=True,
+                                headers=self._auth_headers(), timeout=self.timeout,
+                                allow_redirects=False) as response:
+            if response.status_code == 401 and _retry and self.session.refresh_token:
+                self.refresh()
+                return self.get_bytes(path, params, limit=limit, _retry=False)
+            if response.status_code != 200:
+                raise APIError(response.status_code, None, "Attachment unavailable.")
+            result = bytearray()
+            for chunk in response.iter_content(65536):
+                if limit and len(result) + len(chunk) > limit:
+                    raise ProtonError("Attachment exceeds limit.")
+                result.extend(chunk)
+            return bytes(result)
 
     def post_multipart(
         self, path: str, data: dict[str, Any], files: dict[str, Any], *, _retry: bool = True
@@ -289,9 +317,6 @@ class ProtonAPI:
             headers=headers,
             timeout=self.timeout,
         )
-        if response.status_code == 401 and _retry and self.session.refresh_token:
-            self.refresh()
-            return self.post_multipart(path, data, files, _retry=False)
         try:
             payload = response.json()
         except ValueError:

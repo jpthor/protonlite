@@ -27,6 +27,7 @@ import warnings
 import secrets
 import string
 import requests
+from urllib.parse import urlsplit
 
 from . import calendar as _calendar, crypto, send as _send, srp as _srp
 from .api import _CODE_OK
@@ -44,6 +45,14 @@ _LINK_ACTIVE = 1
 _PAGE = 100  # the children endpoint rejects PageSize >= 150
 _BLOCK_PAGE = 50
 _BLOCK_SIZE = 4 * 1024 * 1024  # Proton's default block size
+
+
+def _block_url(url: str) -> str:
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or parsed.username is not None or parsed.port not in (443, None)
+            or not (parsed.hostname or "").endswith((".proton.me", ".protonmail.ch", ".protonusercontent.com"))):
+        raise ProtonError("Unexpected storage origin.")
+    return url
 
 
 class DriveReader:
@@ -337,13 +346,15 @@ class DriveReader:
 
         block_tokens: list[dict] = []
         for info, upload_link in zip(block_infos, links):
-            resp = requests.post(
-                upload_link["BareURL"],
-                files={"Block": ("blob", encrypted_blocks[info["Index"] - 1], "application/octet-stream")},
-                headers={"pm-storage-token": upload_link["Token"]},
-                timeout=300,
-            )
-            if resp.status_code >= 400:
+            with requests.Session() as transport:
+                transport.trust_env = False
+                resp = transport.post(
+                    _block_url(upload_link["BareURL"]), allow_redirects=False,
+                    files={"Block": ("blob", encrypted_blocks[info["Index"] - 1], "application/octet-stream")},
+                    headers={"pm-storage-token": upload_link["Token"]},
+                    timeout=300,
+                )
+            if resp.status_code >= 300:
                 raise ProtonError(f"block {info['Index']} upload failed (HTTP {resp.status_code})")
             block_tokens.append({"Index": info["Index"], "Token": upload_link["Token"]})
 
@@ -400,13 +411,15 @@ class DriveReader:
                     "name": crypto.decrypt_text(child["Name"], [node], textual=True),
                     "type": "folder" if child["Type"] == LINK_FOLDER else "file",
                     "size": int(child.get("Size", 0) or 0),
+                    "link_id": child["LinkID"],
+                    "revision_id": ((child.get("FileProperties") or {}).get("ActiveRevision") or {}).get("ID"),
                     "mime": child.get("MIMEType", ""),
                 }
             )
         entries.sort(key=lambda e: (e["type"] != "folder", e["name"].lower()))
         return entries
 
-    def download(self, path: str, *, size_limit: int = 0) -> tuple[str, str, bytes]:
+    def download(self, path: str, *, size_limit: int = 0, expected_revision: str = "") -> tuple[str, str, bytes]:
         """Download and decrypt a file. Returns (name, mime, bytes)."""
         share_id, link, node = self._resolve(path)
         if link["Type"] != LINK_FILE:
@@ -418,6 +431,8 @@ class DriveReader:
         props = link["FileProperties"]
         content_key = base64.b64decode(props["ContentKeyPacket"])
         revision_id = props["ActiveRevision"]["ID"]
+        if expected_revision and revision_id != expected_revision:
+            raise ProtonError("File revision changed.")
         name = path.strip("/").split("/")[-1] or link["LinkID"]
 
         data = bytearray()
@@ -434,10 +449,25 @@ class DriveReader:
             if not blocks:
                 break
             for block in blocks:
-                encrypted = requests.get(
-                    block["BareURL"], headers={"pm-storage-token": block["Token"]}, timeout=120
-                ).content
-                data += crypto.decrypt_attachment(content_key, encrypted, [node])
+                if block["Index"] != from_index:
+                    raise ProtonError("Incomplete Drive block sequence.")
+                from_index += 1
+                with requests.Session() as transport:
+                    transport.trust_env = False
+                    with transport.get(_block_url(block["BareURL"]), allow_redirects=False,
+                                       headers={"pm-storage-token": block["Token"]},
+                                       timeout=30, stream=True) as response:
+                        if response.status_code != 200:
+                            raise ProtonError("Drive block unavailable.")
+                        encrypted = bytearray()
+                        for chunk in response.iter_content(65536):
+                            if len(encrypted) + len(chunk) > _BLOCK_SIZE + 65536:
+                                raise ProtonError("Drive block too large.")
+                            encrypted.extend(chunk)
+                part = crypto.decrypt_attachment(content_key, bytes(encrypted), [node])
+                if size_limit and len(data) + len(part) > size_limit:
+                    raise ProtonError("Download exceeds size limit.")
+                data.extend(part)
             if len(blocks) < _BLOCK_PAGE:
                 break
             from_index = blocks[-1]["Index"] + 1

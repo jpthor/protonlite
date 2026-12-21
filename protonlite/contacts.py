@@ -192,3 +192,37 @@ def read_contact(raw: dict, user_bundles) -> Contact:
             if fields.get(attr):
                 setattr(contact, attr, fields[attr])
     return contact
+
+
+def edit_cards(raw, bundles, *, name, emails, phones, org, title, note):
+    """Patch existing signed and private cards. Never put a private field in the public card."""
+    from .cardedit import Card
+
+    cards = {}
+    for row in raw["Cards"]:
+        kind = row["Type"]
+        if kind not in (2, 3) or kind in cards:
+            raise ProtonError("Unsupported or ambiguous card layout.")
+        data = row["Data"]
+        if kind == 3:
+            data = crypto.decrypt_text(data, bundles, textual=True)
+        cards[kind] = Card(data, "VCARD")
+    if 2 not in cards or len(cards[2].values("UID")) != 1:
+        raise ProtonError("Missing signed contact UID.")
+    uid = cards[2].values("UID")[0]
+    if not uid or (3 in cards and cards[3].values("UID") != [uid]):
+        raise ProtonError("Conflicting contact UIDs.")
+    if 3 not in cards and any((phones, org, title, note)):
+        cards[3] = Card(f"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:{uid}\r\nEND:VCARD", "VCARD")
+    for key, values, kind in [
+        ("FN", name, 2), ("EMAIL", emails, 2), ("TEL", phones, 3),
+        ("ORG", org, 3), ("TITLE", title, 3), ("NOTE", note, 3),
+    ]:
+        if values is None:
+            continue
+        if any(c.values(key) for k, c in cards.items() if k != kind):
+            raise ProtonError("Unexpected property placement. Refusing a lossy edit.")
+        if kind in cards:
+            items = values if isinstance(values, list) else [values]
+            cards[kind].set(key, [_escape(v) for v in items if v])
+    return cards[2].render(), cards[3].render() if 3 in cards else None
