@@ -12,3 +12,9 @@ Run `python -m pytest -q` with dependencies installed. The offline GPG test uses
 ## Read-write testing
 
 Version 0.4.0+jpthor.2 adds review snapshots for contact and calendar changes. Pass the returned snapshot to update or delete the reviewed record. Drive rename and trash can pin the link and active revision at resolution. These checks catch changes visible on the final read. Concurrent edits after that read remain possible. VultiMail keeps its original conditional operations available in hybrid mode.
+
+## Native management
+
+The downstream client supports paginated cleanup scans and targeted Trash and Spam batches with CurrentLabelID. It never calls a whole-folder deletion endpoint. RSVP uses an exact attendee token from the invitation and reads back the provider response. Busy schedules require all four result types and complete accessible pages. Contact merge preserves the source and imports selected fields into the corresponding signed or private card. Contact groups use Proton labels. Drive moves, renames and targeted child deletion validate the chosen link and revision before submitting.
+
+Wire formats follow Proton's open-source WebClients declarations for [messages](https://github.com/ProtonMail/WebClients/blob/main/packages/shared/lib/api/messages.ts), [calendar](https://github.com/ProtonMail/WebClients/blob/main/packages/shared/lib/api/calendars.ts), [contacts](https://github.com/ProtonMail/WebClients/blob/main/packages/shared/lib/api/contacts.ts) and [Drive](https://github.com/ProtonMail/WebClients/blob/main/packages/shared/lib/api/drive/link.ts). Test with disposable records. The declarations alone cannot verify live server behavior.

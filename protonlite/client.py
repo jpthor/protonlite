@@ -20,6 +20,7 @@ from . import (
     send as _send,
     srp,
 )
+from .operations import Operations
 from .accounts import AccountStore, default_root
 from .api import _CODE_OK, ProtonAPI, Session, read_session, write_session
 from .crypto import KeyBundle
@@ -150,7 +151,7 @@ def _window_slices(start: int, end: int) -> list[tuple[int, int]]:
     return slices
 
 
-class ProtonMail:
+class ProtonMail(Operations):
     """A logged-in mailbox."""
 
     def __init__(self, api: ProtonAPI, *, session_path: str | os.PathLike[str] | None = None) -> None:
@@ -536,7 +537,7 @@ class ProtonMail:
 
     def empty_folder(self, label: str) -> None:
         """Unconditional folder deletion cannot honor reviewed IDs or label changes."""
-        raise ProtonError("Whole-folder deletion is disabled. Use VultiMail's reviewed Bridge cleanup.")
+        raise ProtonError("Whole-folder deletion is disabled. Use VultiMail's reviewed cleanup.")
 
     def storage(self) -> dict[str, Any]:
         """The account's storage usage, in bytes.
@@ -648,6 +649,7 @@ class ProtonMail:
         attendees: list[str] | None = None,
         notify_minutes: int | None = None,
         from_address: str | None = None,
+        source_card=None,
     ) -> dict[str, Any]:
         """Create an event on a calendar as the organizer.
 
@@ -671,7 +673,7 @@ class ProtonMail:
         signer = self._keys_for_address(member["AddressID"])[0]
         cal_key = self._calendar_keyring(calendar_id).armored
 
-        uid = f"{uuid.uuid4()}@proton.me"
+        uid = source_card.values("UID")[0] if source_card else f"{uuid.uuid4()}@proton.me"
 
         def ical(d: "dt.datetime") -> str:
             return d.astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -691,6 +693,23 @@ class ProtonMail:
                 (f"ORGANIZER;CN={organizer_email}", f"mailto:{organizer_email}"),
             ],
         )
+        if source_card:
+            from .cardedit import Card
+            organizer = source_card.values("ORGANIZER")
+            if organizer and [v.casefold() for v in organizer] != ["mailto:" + organizer_email.casefold()]:
+                raise ProtonError("An organizer must own this calendar.")
+            signed = {"UID","DTSTAMP","DTSTART","DTEND","SEQUENCE","ORGANIZER","RRULE","EXDATE","RDATE","STATUS","TRANSP"}
+            current = Card(source_card.render(), "VEVENT")
+            for i,key in current.keys.items():
+                if key not in signed:
+                    current.lines[i] = ""
+            if not organizer:
+                current.extra.append("ORGANIZER:mailto:" + organizer_email)
+            if not current.values("DTSTAMP"):
+                current.extra.append("DTSTAMP:" + dtstamp)
+            if any(l.upper().startswith("BEGIN:") and l.upper() not in ("BEGIN:VCALENDAR","BEGIN:VEVENT") for l in current.lines):
+                raise ProtonError("Nested calendar data needs a dedicated editor.")
+            clear_vcal = current.render()
         clear_sig = _calendar.detached_signature(clear_vcal, signer)
 
         # Shared, encrypted: the title, place and notes.
@@ -698,6 +717,10 @@ class ProtonMail:
             uid,
             [("SUMMARY", summary), ("LOCATION", location), ("DESCRIPTION", description)],
         )
+        if source_card:
+            private = Card(_calendar.vevent(uid, []),"VEVENT")
+            private.extra.extend(source_card.lines[i] for i,key in source_card.keys.items() if key not in signed)
+            enc_vcal = private.render()
         enc_data, enc_sig = _calendar.encrypt_card(enc_vcal, session_key, cal_key, signer=signer)
 
         event: dict[str, Any] = {
@@ -739,7 +762,7 @@ class ProtonMail:
             if added_proton:
                 event["AddedProtonAttendees"] = added_proton
 
-        body = {"MemberID": member_id, "Events": [{"Overwrite": 1, "Event": event}]}
+        body = {"MemberID": member_id, "Events": [{"Overwrite": 0 if source_card else 1, "Event": event}]}
         payload = self.api.put(
             f"/calendar/v1/{calendar_id}/events/sync", json_body=body, accept_multiple=True
         )

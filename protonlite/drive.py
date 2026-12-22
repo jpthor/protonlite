@@ -9,7 +9,7 @@ ContentKeyPacket -- the content session key wrapped to the file's node key -- an
 its bytes are stored as encrypted blocks on a CDN, each a bare data packet under
 that one session key.
 
-This reads only. Names and file bytes may come from things other people shared
+Names and file bytes may come from things other people shared
 into the drive, so a caller treats them as untrusted, like a mail body.
 
 Mirrors the read chain of Proton's own MIT Go client (ProtonMail/go-proton-api:
@@ -187,6 +187,10 @@ class DriveReader:
 
     @staticmethod
     def _check_file(child, expected_link, expected_revision):
+        if expected_link and expected_revision == "DIRECTORY":
+            if child["Type"] != LINK_FOLDER or child["LinkID"] != expected_link:
+                raise ProtonError("Drive folder changed.")
+            return
         if expected_link or expected_revision:
             revision = ((child.get("FileProperties") or {}).get("ActiveRevision") or {}).get("ID")
             if (not expected_link or not expected_revision or child.get("Type") != LINK_FILE
@@ -226,9 +230,18 @@ class DriveReader:
             warnings.simplefilter("ignore")
             return str(pgpy.PGPMessage.from_blob(new_key_packet + data_packet))
 
-    def move(self, src_path: str, dest_folder_path: str) -> str:
+    def delete_child(self, path, *, expected_link, expected_revision):
+        from .operations import identifier, batch_success
+        share, parent, _, child = self._resolve_parent_child(path)
+        self._check_file(child, identifier(expected_link), identifier(expected_revision))
+        result = self.api.post(f"/drive/shares/{identifier(share)}/folders/{identifier(parent['LinkID'])}/delete_multiple",
+                               json_body={"LinkIDs":[expected_link]}, accept_multiple=True)
+        batch_success(result, 1)
+
+    def move(self, src_path: str, dest_folder_path: str, *, new_name="", expected_link="", expected_revision="") -> str:
         share_id, _src_parent, src_parent_node, child = self._resolve_parent_child(src_path)
-        name = src_path.strip("/").split("/")[-1]
+        self._check_file(child, expected_link, expected_revision)
+        name = new_name or src_path.strip("/").split("/")[-1]
         _sid2, dest_link, dest_node = self._resolve(dest_folder_path)
         if dest_link["Type"] != LINK_FOLDER:
             raise ProtonError(f"{dest_folder_path!r} is not a folder")

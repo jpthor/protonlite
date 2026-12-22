@@ -1,0 +1,238 @@
+from copy import deepcopy
+from unittest.mock import Mock, patch
+import pytest
+from protonlite import ProtonMail, ProtonError, calendar, contacts
+from protonlite.client import _snapshot
+
+
+def test_scoped_removal():
+    client = ProtonMail(Mock())
+    row = {"ID": "a", "LabelIDs": ["3"]}
+    client.api.get.return_value = {"Total": 1, "Messages": [row]}
+    assert client.cleanup_rows("3")[0].id == "a"
+    for label in ("0", "4"):
+        with pytest.raises(ProtonError):
+            client.cleanup_rows(label)
+    client.api.get.return_value = {"Total": 2, "Messages": [row]}
+    with pytest.raises(ProtonError):
+        client.cleanup_rows("3")
+    for label, ids in [("0", ["a"]), ("3", []), ("4", ["a", "a"])]:
+        with pytest.raises(ProtonError):
+            client.delete_reviewed(label, ids)
+    client.api.put.assert_not_called()
+    client.api.put.return_value = {
+        "Code": 1001,
+        "Responses": [{"Response": {"Code": 1000}}],
+    }
+    client.delete_reviewed("3", ["a"])
+    client.api.put.assert_called_once_with(
+        "/mail/v4/messages/delete",
+        json_body={"IDs": ["a"], "CurrentLabelID": "3"},
+        accept_multiple=True,
+    )
+    with pytest.raises(ProtonError):
+        client.delete_reviewed("4", ["a", "b"])
+
+
+@pytest.mark.parametrize(
+    ("response", "status"), [("accepted", 3), ("declined", 2), ("tentative", 1)]
+)
+def test_rsvp_checks_and_readback(response, status):
+    client = ProtonMail(Mock())
+    client.addresses = Mock(return_value=[{"Email": "me@example.org", "Status": 1}])
+    client._calendar_keyring = Mock(return_value=object())
+    raw = {
+        "ID": "e",
+        "IsOrganizer": 0,
+        "UID": "uid",
+        "SharedKeyPacket": "AAAA",
+        "SharedEvents": [
+            {
+                "Type": 2,
+                "Data": calendar.vevent(
+                    "uid",
+                    [("ORGANIZER", "mailto:org@example.org"), ("RRULE", "FREQ=WEEKLY")],
+                ),
+            }
+        ],
+        "AttendeesEvents": [{"Type": 3, "Data": "AAAA"}],
+        "AttendeesInfo": {
+            "Attendees": [{"ID": "person", "Token": "token", "Status": 0}],
+            "MoreAttendees": 0,
+        },
+    }
+    card = calendar.vevent(
+        "uid", [calendar.attendee_property("me@example.org", "token")]
+    )
+    client._raw_event = Mock(return_value=raw)
+    with patch("protonlite.crypto.decrypt_attachment", return_value=card.encode()):
+        for key, value in [
+            ("RecurrenceID", 2),
+            ("IsOrganizer", 1),
+            ("UID", "different"),
+        ]:
+            changed = dict(raw, **{key: value})
+            client._raw_event.return_value = changed
+            with pytest.raises(ProtonError):
+                client.rsvp_event(
+                    "cal", "e", "me@example.org", response, _snapshot(changed)
+                )
+        client._raw_event.return_value = raw
+        with pytest.raises(ProtonError):
+            client.rsvp_event("cal", "e", "me@example.org", response, "stale")
+        client.api.put.assert_not_called()
+        updated = deepcopy(raw)
+        updated["AttendeesInfo"]["Attendees"][0]["Status"] = status
+        client._raw_event.side_effect = [raw, updated]
+        assert (
+            client.rsvp_event("cal", "e", "me@example.org", response, _snapshot(raw))
+            == response.upper()
+        )
+        assert client.api.put.call_args.args == (
+            "/calendar/v1/cal/events/e/attendees/person",
+        )
+        assert client.api.put.call_args.kwargs["json_body"]["Status"] == status
+        client._raw_event.side_effect = [raw, raw]
+        with pytest.raises(ProtonError):
+            client.rsvp_event("cal", "e", "me@example.org", response, _snapshot(raw))
+
+
+def test_busy_requires_access():
+    client = ProtonMail(Mock())
+    client.api.get.return_value = {
+        "BusySchedule": {
+            "IsDataAccessible": True,
+            "BusyTimeSlots": [{"Start": 1, "End": 3}],
+            "More": False,
+        }
+    }
+    assert client.busy_slots("me@example.org", 2, 4) == [(2, 3)]
+    assert client.api.get.call_count == 4
+    client.api.get.return_value["BusySchedule"]["IsDataAccessible"] = False
+    with pytest.raises(ProtonError):
+        client.busy_slots("me@example.org", 2, 4)
+
+
+def test_card_merge_preserves_labels_and_private_fields():
+    client = ProtonMail(Mock())
+
+    def contact(key):
+        return {
+            "ID": key,
+            "Cards": [
+                {
+                    "Type": 2,
+                    "Data": f"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:{key}\r\nitem1.EMAIL;TYPE=work:{key}@example.org\r\nitem1.X-ABLabel:Work\r\nEND:VCARD\r\n",
+                }
+            ],
+        }
+
+    a, b = contact("a"), contact("b")
+    client.api.get.side_effect = [{"Contact": b}, {"Contact": a}]
+    with (
+        patch.object(client, "_user_keys", return_value=[object()]),
+        patch.object(contacts, "make_cards", return_value=[]) as make,
+    ):
+        assert client.merge_contacts("a", "b", _snapshot(a), _snapshot(b))
+        card = make.call_args.args[0]
+        assert (
+            "UID:a" in card
+            and "item2.EMAIL;TYPE=work:b@example.org" in card
+            and "item2.X-ABLabel:Work" in card
+        )
+        assert client.api.put.call_count == 1 and client.api.put.call_args.args == (
+            "/contacts/v4/contacts/a",
+        )
+
+
+def test_group_reconciles_reviewed_members():
+    client = ProtonMail(Mock())
+    old = {
+        "g": {
+            "id": "g",
+            "name": "Team",
+            "members": {"m": "old@test.org"},
+            "snapshot": "tag",
+        }
+    }
+    new = {"g": dict(old["g"], members={"n": "new@test.org"})}
+    client.contact_groups = Mock(side_effect=[(old, {"n": "new@test.org"}), (new, {})])
+    client.api.put.return_value = {"Code": 1000}
+    assert client.save_contact_group("g", "Team", ["new@test.org"], "tag") == new["g"]
+    assert [c.args[0].split("/")[-1] for c in client.api.put.call_args_list] == [
+        "label",
+        "unlabel",
+    ]
+
+
+def test_raw_contact_and_calendar_edits_round_trip():
+    client = ProtonMail(Mock())
+    client._user_keys = Mock(return_value=[object()])
+    original = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c\r\nFN:Test\r\nEMAIL:a@example.org\r\nEND:VCARD\r\n"
+    client.api.get.return_value = {
+        "Contact": {"ID": "c", "Cards": [{"Type": 2, "Data": original}]}
+    }
+    data, tag = client.read_vcard("c")
+    with patch.object(contacts, "make_cards", return_value=[]) as make:
+        client.save_vcard(
+            data.replace("END:VCARD", "ADR:;;1 Example St;;;;\r\nEND:VCARD"), "c", tag
+        )
+        assert "ADR:" not in make.call_args.args[0]
+        assert "ADR:" in make.call_args.args[1]
+        with pytest.raises(ProtonError):
+            client.save_vcard(data.replace("UID:c", "UID:wrong"), "c", tag)
+    raw = {
+        "ID": "e",
+        "SharedKeyPacket": "AAAA",
+        "SharedEvents": [
+            {
+                "Type": 2,
+                "Data": calendar.vevent(
+                    "id",
+                    [
+                        ("DTSTART", "20261010T110000Z"),
+                        ("DTEND", "20261010T120000Z"),
+                        ("RRULE", "FREQ=WEEKLY"),
+                    ],
+                ),
+            },
+            {"Type": 3, "Data": "AAAA"},
+        ],
+    }
+    client._calendar_keyring = Mock()
+    client._raw_event = Mock(return_value=raw)
+    with (
+        patch(
+            "protonlite.crypto.decrypt_attachment",
+            return_value=calendar.vevent("id", [("SUMMARY", "Original")]).encode(),
+        ),
+        patch.object(client, "update_event") as update,
+    ):
+        data, tag = client.read_ical("cal", "e")
+        assert "RRULE:FREQ=WEEKLY" in data
+        client.save_ical("cal", data.replace("Original", "Edited"), "e", tag)
+        update.assert_called_once_with(
+            "cal", "e", expected_snapshot=tag, summary="Edited"
+        )
+        with pytest.raises(ProtonError):
+            client.save_ical("cal", data.replace("WEEKLY", "DAILY"), "e", tag)
+
+
+def test_reviewed_directory_deletion_only_one_child():
+    client = ProtonMail(Mock())
+    drive = client.drive()
+    drive._resolve_parent_child = Mock(
+        return_value=("s", {"LinkID": "p"}, None, {"LinkID": "f", "Type": 1})
+    )
+    with pytest.raises(ProtonError):
+        drive.delete_child(
+            "root/dir", expected_link="stale", expected_revision="DIRECTORY"
+        )
+    client.api.post.assert_not_called()
+    client.api.post.return_value = {"Code": 1000}
+    drive.delete_child("root/dir", expected_link="f", expected_revision="DIRECTORY")
+    client.api.post.assert_called_once_with(
+        "/drive/shares/s/folders/p/delete_multiple",
+        json_body={"LinkIDs": ["f"]},
+        accept_multiple=True,
+    )

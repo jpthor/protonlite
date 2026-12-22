@@ -142,7 +142,7 @@ def decrypt_event(raw: dict, calendar_bundle: KeyBundle) -> CalendarEvent:
         description=fields.get("DESCRIPTION", ""),
         organizer=fields.get("ORGANIZER", ""),
         rrule=raw.get("RRule") or fields.get("RRULE", ""),
-        num_attendees=len(raw.get("Attendees") or []),
+        num_attendees=len((raw.get("AttendeesInfo") or {}).get("Attendees") or raw.get("Attendees") or []),
         uid=raw.get("UID") or "",
         recurrence_id=(
             int(raw["RecurrenceID"]) if raw.get("RecurrenceID") is not None else None
