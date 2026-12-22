@@ -18,3 +18,27 @@ Version 0.4.0+jpthor.2 adds review snapshots for contact and calendar changes. P
 The downstream client supports paginated cleanup scans and targeted Trash and Spam batches with CurrentLabelID. It never calls a whole-folder deletion endpoint. RSVP uses an exact attendee token from the invitation and reads back the provider response. Busy schedules require all four result types and complete accessible pages. Contact merge preserves the source and imports selected fields into the corresponding signed or private card. Contact groups use Proton labels. Drive moves, renames and targeted child deletion validate the chosen link and revision before submitting.
 
 Wire formats follow Proton's open-source WebClients declarations for [messages](https://github.com/ProtonMail/WebClients/blob/main/packages/shared/lib/api/messages.ts), [calendar](https://github.com/ProtonMail/WebClients/blob/main/packages/shared/lib/api/calendars.ts), [contacts](https://github.com/ProtonMail/WebClients/blob/main/packages/shared/lib/api/contacts.ts) and [Drive](https://github.com/ProtonMail/WebClients/blob/main/packages/shared/lib/api/drive/link.ts). Test with disposable records. The declarations alone cannot verify live server behavior.
+
+## Scoped provider API
+
+Version 0.4.0+jpthor.4 includes the standalone Python package `protonlite_provider`. It runs without VultiMail or MCP. Use an existing private session and the stable user ID from trusted setup. The application supplies an allowlist of services, folders, addresses and grants. Keep it separate from untrusted request arguments.
+
+```python
+from protonlite_provider.provider import ProtonProvider
+
+policy = {
+    "user_id": approved_user_id,
+    "folders": ["INBOX"],
+    "blocked_senders": [],
+    "services": [],
+    "grants": [],
+}
+account = ProtonProvider.from_session(session_path, policy)
+summaries = account.dispatch("mail", {"folder": "INBOX", "unread": True, "limit": 5})
+```
+
+Use one instance per account and serialize requests. Handles and cleanup previews belong to that instance. The constructor accepting a client is for trusted callers that already established transport and identity checks. Use `from_session` for the checked path. The application handles owner approvals, process isolation, timeouts and error redaction. A trusted host must authorize every write. Never pass an agent a client, token or session path.
+
+The operation map in `protonlite_provider/scope.py` defines grants. Calendar requires a selected calendar ID, Drive requires an approved root and outgoing mail requires approved senders. Storage uses the existing VultiMail Versions and VultiMail Recovery folder names for compatibility.
+
+For independent alias management install the `simplelogin` extra and use `protonlite_provider.simplelogin.API` with a separate owner-provided SimpleLogin API key. A Proton session does not authorize alias access.
