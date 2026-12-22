@@ -76,3 +76,31 @@ def test_from_session_binds_account_and_copies_scope(monkeypatch):
     scope["user_id"] = "other"
     with pytest.raises(PermissionError):
         provider.ProtonProvider.from_session("session", scope)
+
+
+def test_explicit_drive_root():
+    client = Mock()
+    policy = {"drive_root": "/", "services": ["drive"]}
+    account = provider.ProtonProvider(client, policy)
+    account.drive_entries()
+    client.drive().list_folder.assert_called_once_with("")
+    with pytest.raises(PermissionError):
+        account.drive_folder("nested")
+    policy["grants"] = ["tree", "file_edit", "download"]
+    assert account.drive_folder("nested") == "nested"
+    for path in ("", "/", "/file", "../file", "a//b", "a/../b"):
+        with pytest.raises(ValueError):
+            account.split_path(path)
+    row = dict(name="file", type="file", link_id="link", revision_id="rev")
+    client.drive().list_folder.return_value = [row]
+    tag = account.file_handle(row, "")["file_id"]
+    account.operations.transfer("file", "new", tag)
+    client.drive().rename.assert_called_once_with(
+        "file", "new", expected_link="link", expected_revision="rev"
+    )
+    policy["drive_root"] = "Team"
+    assert account.drive_folder("nested") == "Team/nested"
+    for bad in ("", "//", "/Team", ".."):
+        policy["drive_root"] = bad
+        with pytest.raises(ValueError):
+            account.drive_folder("")
