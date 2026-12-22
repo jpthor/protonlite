@@ -21,7 +21,7 @@ Wire formats follow Proton's open-source WebClients declarations for [messages](
 
 ## Scoped provider API
 
-Version 0.4.0+jpthor.5 includes the standalone Python package `protonlite_provider`. It runs without VultiMail or MCP. Use an existing private session and the stable user ID from trusted setup. The application supplies an allowlist of services, folders, addresses and grants. Keep it separate from untrusted request arguments.
+Version 0.4.0+jpthor.6 includes the standalone Python package `protonlite_provider`. It runs without VultiMail or MCP. Use an existing private session and the stable user ID from trusted setup. The application supplies an allowlist of services, folders, addresses and grants. Keep it separate from untrusted request arguments.
 
 ```python
 from protonlite_provider.provider import ProtonProvider
