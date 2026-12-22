@@ -292,7 +292,7 @@ def vevent(uid: str, properties: list[tuple[str, str]]) -> str:
     which pass a pre-formatted value). UID is always included to tie the cards of
     one event together.
     """
-    raw_value_props = ("DTSTART", "DTEND", "DTSTAMP", "ORGANIZER", "ATTENDEE", "SEQUENCE")
+    raw_value_props = ("DTSTART", "DTEND", "DTSTAMP", "ORGANIZER", "ATTENDEE", "SEQUENCE", "RRULE")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", f"UID:{uid}"]
     for name, value in properties:
         bare = name.split(";", 1)[0].upper()
@@ -485,7 +485,27 @@ def generate_calendar_key(passphrase: str) -> str:
         shutil.rmtree(home, ignore_errors=True)
 
 
-def ical_to_datetime(line: str) -> "object":
+def validate_rule(rule, start):
+    import re
+    from dateutil.rrule import rrulestr
+    from .errors import ProtonError
+
+    if len(rule) > 1024 or not re.fullmatch("[A-Z0-9=;,+-]+", rule):
+        raise ProtonError("Invalid recurrence rule.")
+    fields = {}
+    for pair in rule.split(";"):
+        key, _, value = pair.partition("=")
+        if key in fields or not value or key in {"BYSECOND", "BYMINUTE", "BYHOUR"}:
+            raise ProtonError("Unsupported recurrence field.")
+        fields[key] = value
+    if (fields.get("FREQ") not in {"DAILY", "WEEKLY", "MONTHLY", "YEARLY"}
+            or ("COUNT" in fields and "UNTIL" in fields)
+            or any(int(fields.get(k, "1")) <= 0 for k in ("COUNT", "INTERVAL"))):
+        raise ProtonError("Invalid recurrence rule.")
+    rrulestr(rule, dtstart=start)
+
+
+def ical_to_datetime(line: str, *, strict=False) -> "object":
     """Parse a DTSTART/DTEND property line to an aware datetime.
 
     Handles a trailing Z (UTC), a TZID parameter (resolved with zoneinfo), or a
@@ -496,7 +516,10 @@ def ical_to_datetime(line: str) -> "object":
     name, value = line.split(":", 1)
     params = name.split(";")[1:]
     tzid = next((p[5:] for p in params if p.upper().startswith("TZID=")), "")
+    tzid = tzid.strip('"')
     value = value.strip()
+    if strict and tzid and value.endswith("Z"):
+        raise ValueError("Conflicting time zones")
     if value.endswith("Z"):
         return dt.datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
     if "T" in value:
@@ -507,9 +530,13 @@ def ical_to_datetime(line: str) -> "object":
         try:
             from zoneinfo import ZoneInfo
 
-            return naive.replace(tzinfo=ZoneInfo(tzid))
+            local = naive.replace(tzinfo=ZoneInfo(tzid))
+            if strict and local.astimezone(dt.timezone.utc).astimezone(local.tzinfo) != local:
+                raise ValueError("Nonexistent local time")
+            return local
         except Exception:
-            pass
+            if strict:
+                raise
     return naive.replace(tzinfo=dt.timezone.utc)
 
 

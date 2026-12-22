@@ -675,6 +675,7 @@ class ProtonMail(Operations):
         notify_minutes: int | None = None,
         from_address: str | None = None,
         source_card=None,
+        rrule: str = "",
     ) -> dict[str, Any]:
         """Create an event on a calendar as the organizer.
 
@@ -686,6 +687,10 @@ class ProtonMail(Operations):
         import uuid
 
         attendees = [a.strip() for a in (attendees or []) if a.strip()]
+        if rrule:
+            if source_card or attendees:
+                raise ProtonError("Use a standalone recurring event without attendees.")
+            _calendar.validate_rule(rrule, start)
         calendar = next((c for c in self.list_calendars() if c["ID"] == calendar_id), None)
         if calendar is None:
             raise ProtonError(f"unknown calendar {calendar_id}")
@@ -707,13 +712,20 @@ class ProtonMail(Operations):
         dtstart, dtend = ical(start), ical(end)
         session_key = os.urandom(32)
 
+        def timing(name, value):
+            zone = getattr(value.tzinfo, "key", None)
+            if zone and not attendees:
+                return (f"{name};TZID={zone}", value.strftime("%Y%m%dT%H%M%S"))
+            return (name, ical(value))
+
         # Shared, signed-but-clear: the timing and organizer anyone may see.
         clear_vcal = _calendar.vevent(
             uid,
             [
                 ("DTSTAMP", dtstamp),
-                ("DTSTART", dtstart),
-                ("DTEND", dtend),
+                timing("DTSTART", start),
+                timing("DTEND", end),
+                *([("RRULE", rrule)] if rrule else []),
                 ("SEQUENCE", "0"),
                 (f"ORGANIZER;CN={organizer_email}", f"mailto:{organizer_email}"),
             ],
@@ -724,16 +736,14 @@ class ProtonMail(Operations):
             if organizer and [v.casefold() for v in organizer] != ["mailto:" + organizer_email.casefold()]:
                 raise ProtonError("An organizer must own this calendar.")
             signed = {"UID","DTSTAMP","DTSTART","DTEND","SEQUENCE","ORGANIZER","RRULE","EXDATE","RDATE","STATUS","TRANSP"}
-            current = Card(source_card.render(), "VEVENT")
-            for i,key in current.keys.items():
-                if key not in signed:
-                    current.lines[i] = ""
+            # Keep timezone definitions and calendar metadata outside the signed payload.
+            current = Card(_calendar.vevent(uid, []), "VEVENT")
+            current.extra.extend(source_card.lines[i] for i, key in source_card.keys.items()
+                                 if key in signed and key != "UID")
             if not organizer:
                 current.extra.append("ORGANIZER:mailto:" + organizer_email)
-            if not current.values("DTSTAMP"):
+            if not source_card.values("DTSTAMP"):
                 current.extra.append("DTSTAMP:" + dtstamp)
-            if any(l.upper().startswith("BEGIN:") and l.upper() not in ("BEGIN:VCALENDAR","BEGIN:VEVENT") for l in current.lines):
-                raise ProtonError("Nested calendar data needs a dedicated editor.")
             clear_vcal = current.render()
         clear_sig = _calendar.detached_signature(clear_vcal, signer)
 

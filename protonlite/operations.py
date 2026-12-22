@@ -373,32 +373,18 @@ class Operations:
             raise ProtonError("Inspect partially updated group.")
         return current
 
-    def read_vcard(self, key):
+    def read_vcard(self, key, *, for_edit=False):
         from .client import _snapshot
-        from .contacts import edit_cards
+        from .contacts import edit_cards, merged_vcard
 
         raw = self.api.get(f"/contacts/v4/contacts/{identifier(key)}")["Contact"]
         if raw["ID"] != key:
             raise ProtonError("Different contact.")
-        public, private = edit_cards(
-            raw,
-            self._user_keys(),
-            name=None,
-            emails=None,
-            phones=None,
-            org=None,
-            title=None,
-            note=None,
-        )
-        card = Card(public, "VCARD")
-        if private:
-            detail = Card(private, "VCARD")
-            card.extra.extend(
-                detail.lines[i]
-                for i, k in detail.keys.items()
-                if k not in ("UID", "VERSION", "PRODID")
-            )
-        return card.render(), _snapshot(raw)
+        if for_edit:
+            # Legacy layouts are readable but must never be rewritten implicitly.
+            edit_cards(raw, self._user_keys(), name=None, emails=None, phones=None,
+                       org=None, title=None, note=None)
+        return merged_vcard(raw, self._user_keys), _snapshot(raw)
 
     def save_vcard(self, content, key="", snapshot=""):
         from .contacts import make_cards
@@ -412,7 +398,7 @@ class Operations:
         ):
             raise ProtonError("Expected vCard with UID, version and name.")
         if key:
-            previous, tag = self.read_vcard(key)
+            previous, tag = self.read_vcard(key, for_edit=True)
             if tag != snapshot or Card(previous, "VCARD").values("UID") != [uid]:
                 raise ProtonError("Contact changed.")
         elif snapshot:
@@ -529,7 +515,26 @@ class Operations:
         ends = [parsed.lines[i] for i, k in parsed.keys.items() if k == "DTEND"]
         if len(starts) != 1 or len(ends) != 1:
             raise ProtonError("Invalid event time.")
-        start, end = map(calendar.ical_to_datetime, (starts[0], ends[0]))
+        stack = []
+        allowed = {(): {"VCALENDAR", "VEVENT"}, ("VCALENDAR",): {"VEVENT", "VTIMEZONE"},
+                   ("VCALENDAR", "VTIMEZONE"): {"STANDARD", "DAYLIGHT"}}
+        for line in filter(None, parsed.lines):
+            head, prop = _head(line)
+            if prop == "BEGIN":
+                component = line[len(head) + 1:].upper()
+                if component not in allowed.get(tuple(stack), set()):
+                    raise ProtonError("Unsupported calendar component.")
+                stack.append(component)
+            elif prop == "END":
+                stack.pop()
+            elif prop == "METHOD":
+                raise ProtonError("Use the invitation workflow.")
+        start, end = (calendar.ical_to_datetime(line, strict=True) for line in (starts[0], ends[0]))
+        rules = parsed.values("RRULE")
+        if rules:
+            if len(rules) != 1:
+                raise ProtonError("Expected one recurrence rule.")
+            calendar.validate_rule(rules[0], start)
         if end <= start:
             raise ProtonError("Invalid event range.")
         title = calendar._unescape((parsed.values("SUMMARY") or [""])[0])

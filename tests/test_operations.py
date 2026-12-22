@@ -236,3 +236,85 @@ def test_reviewed_directory_deletion_only_one_child():
         json_body={"LinkIDs": ["f"]},
         accept_multiple=True,
     )
+
+
+def test_legacy_cards_read_without_permitting_rewrite():
+    client = ProtonMail(Mock())
+    client._user_keys = Mock(return_value=[object()])
+    public = "BEGIN:VCARD\nVERSION:4.0\nEMAIL:x@example.org\nEND:VCARD"
+    private = "BEGIN:VCARD\nVERSION:4.0\nTEL:123\nEND:VCARD"
+    rows = [{"Type": 0, "Data": public}, {"Type": 1, "Data": "cipher"}]
+    client.api.get.return_value = {"Contact": {"ID": "secret", "Name": "Test", "Cards": rows}}
+    with patch.object(contacts.crypto, "decrypt_text", return_value=private):
+        data, tag = client.read_vcard("secret")
+        assert (data, tag) == client.read_vcard("secret")
+        assert "secret" not in data and data.count("UID:") == 1
+        assert "TEL:123" in data and "EMAIL:x@example.org" in data
+        with pytest.raises(ProtonError):
+            client.save_vcard(data, "secret", tag)
+        client.api.put.assert_not_called()
+    with patch.object(contacts.crypto, "decrypt_text", side_effect=ProtonError()):
+        with pytest.raises(ProtonError):
+            client.read_vcard("secret")
+
+
+@pytest.mark.parametrize("day,weekday", [(23, "MO"), (25, "WE"), (27, "FR"), (29, "SU")])
+@pytest.mark.parametrize("typed", [True, False])
+def test_sydney_weekly_series(day, weekday, typed):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    from protonlite_provider.provider import event_times
+
+    client = ProtonMail(Mock())
+    member = {"ID": "member", "AddressID": "a", "Email": "test@example.org"}
+    client.list_calendars = Mock(return_value=[{"ID": "cal", "Members": [member]}])
+    client.addresses = Mock(return_value=[{"ID": "a"}])
+    client._keys_for_address = Mock(return_value=[Mock()])
+    client._calendar_keyring = Mock()
+    client.api.put.return_value = {"Responses": [{"Response": {"Event": {"ID": "new"}}}]}
+    zone = "Australia/Sydney"
+    rule = "FREQ=WEEKLY;BYDAY=" + weekday
+    first, last = f"202611{day}T180000", f"202611{day}T190000"
+    start, end = event_times(dict(start=first, end=last, timezone=zone))
+    with patch.object(calendar, "detached_signature"), patch.object(
+        calendar, "encrypt_card", return_value=("data", "sig")
+    ) as encrypt, patch.object(calendar, "wrap_session_key"):
+        if typed:
+            client.create_event("cal", summary="Aria Call", start=start, end=end, rrule=rule)
+        else:
+            client.save_ical("cal", f"""BEGIN:VCALENDAR
+BEGIN:VTIMEZONE
+TZID:{zone}
+BEGIN:STANDARD
+RRULE:FREQ=YEARLY
+END:STANDARD
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:test
+SUMMARY:Aria Call
+DTSTART;TZID={zone}:{first}
+DTEND;TZID={zone}:{last}
+RRULE:{rule}
+END:VEVENT
+END:VCALENDAR""")
+        assert "Aria Call" in encrypt.call_args.args[0]
+    event = client.api.put.call_args.kwargs["json_body"]["Events"][0]["Event"]
+    clear = event["SharedEventContent"][0]["Data"]
+    assert "Aria Call" not in clear and "VTIMEZONE" not in clear
+    assert f"DTSTART;TZID={zone}:{first}" in clear and f"DTEND;TZID={zone}:{last}" in clear
+    assert "RRULE:" + rule in clear and clear.count("RRULE") == 1
+    ev = calendar.CalendarEvent("e", int(start.timestamp()), int(end.timestamp()), zone, rrule=rule)
+    times = calendar.occurrences(ev, ev.start, ev.start + 363 * 86400)
+    assert len(times) == 52
+    assert {dt.datetime.fromtimestamp(a, ZoneInfo(zone)).hour for a, b in times} == {18}
+    assert {dt.datetime.fromtimestamp(a, ZoneInfo("Asia/Dubai")).hour for a, b in times} == {11, 12}
+    assert all(b - a == 3600 for a, b in times)
+
+
+def test_reject_unsafe_rule_and_invalid_time():
+    from protonlite_provider.provider import event_times
+    with pytest.raises(ValueError):
+        event_times(dict(start="20261004T023000", end="20261004T040000", timezone="Australia/Sydney"))
+    for rule in ("FREQ=WEEKLY\nATTENDEE:x", "FREQ=DAILY;INTERVAL=0", "FREQ=SECONDLY"):
+        with pytest.raises(ProtonError):
+            calendar.validate_rule(rule, None)

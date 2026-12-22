@@ -245,6 +245,16 @@ class Native:
         )
 
     @operation("contact_details", read=True)
+    def check_contact_account(self, address: str) -> dict[str, object]:
+        """Check an active address on the connected account without changing send permissions."""
+        from .scope import address as validate_address
+
+        expected = validate_address(address).casefold()
+        rows = self.client.api.get("/core/v4/addresses")["Addresses"]
+        return {"matches": any(row.get("Status") == 1 and row["Email"].casefold() == expected
+                               for row in rows)}
+
+    @operation("contact_details", read=True)
     def read_contact(self, path: str) -> dict[str, object]:
         """Read a contact as a complete vCard and snapshot using its contact_id as path."""
         data, tag = self.client.read_vcard(self.reader.resolve("contacts", path))
