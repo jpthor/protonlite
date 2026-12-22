@@ -211,6 +211,7 @@ class ProtonAPI:
         authenticated: bool = True,
         accept_multiple: bool = False,
         _retry: bool = True,
+        _login_verification: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         headers = self._auth_headers() if authenticated else {}
         login_post = method == "POST" and path == "/auth/v4"
@@ -218,10 +219,17 @@ class ProtonAPI:
             # Consume before I/O. Neither failures nor redirects may replay the token.
             headers.update(self._verification)
             self._verification = {}
+        if _login_verification is not None:
+            if method != "GET" or path not in ("/core/v4/users", "/core/v4/keys/salts") or not headers:
+                raise ValueError("Verification requires an authenticated login read.")
+            token, kind = _login_verification
+            headers["x-pm-human-verification-token"] = token
+            headers["x-pm-human-verification-token-type"] = kind
+            _retry = False
         response = self._http.request(
             method,
             f"{self.host}{path}",
-            allow_redirects=not login_post,
+            allow_redirects=not login_post and _login_verification is None,
             json=json_body,
             params=params,
             headers=headers,
@@ -440,15 +448,15 @@ class ProtonAPI:
                 answered += 1
                 if prompt is None or answered > rounds:
                     raise
-                self._carry_verification(challenge, prompt, method)
+                self.set_verification_token(*self._answer_verification(challenge, prompt, method))
 
-    def _carry_verification(
+    def _answer_verification(
         self,
         challenge: HumanVerificationRequired,
         prompt: Callable[[HumanVerificationRequired], str | None],
         method: str,
-    ) -> None:
-        """Wait for a person to complete the check, then carry its token."""
+    ) -> tuple[str, str]:
+        """Wait for the owner, then check the deadline before using the answer."""
         token = prompt(challenge) or challenge.token
         # Read the deadline the challenge came with rather than the one it had
         # when it arrived: the prompt is where the time goes.
@@ -458,7 +466,7 @@ class ProtonAPI:
                 "the verification expired before it came back; run the login again "
                 "for a fresh one and complete it without leaving the page waiting"
             )
-        self.set_verification_token(token, method or _offered_method(challenge.methods))
+        return token, method or _offered_method(challenge.methods)
 
     def _settle_second_factor(
         self,
