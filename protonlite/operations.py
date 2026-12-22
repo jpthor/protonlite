@@ -410,15 +410,26 @@ class Operations:
             return "BEGIN:VCARD\r\n" + "\r\n".join(lines) + "\r\nEND:VCARD\r\n"
 
         public, private = [], []
+        creating_v4 = not key and card.values("VERSION") == ["4.0"]
+        if creating_v4:
+            public.append("VERSION:4.0")
+            private.append("VERSION:4.0")
+            if not card.values("PRODID"):
+                public.append("PRODID:-//protonlite//EN")
         for i, k in card.keys.items():
             line = card.lines[i]
             if k in ("UID", "VERSION"):
+                if creating_v4:
+                    continue
                 public.append(line)
                 private.append(line)
             elif k in ("PRODID", "FN", "EMAIL"):
                 public.append(line)
             else:
                 private.append(line)
+        if creating_v4:
+            public.append("UID:" + uid)
+            private.append("UID:" + uid)
         cards = make_cards(
             part(public),
             part(private) if len(private) > 2 else None,
@@ -429,12 +440,37 @@ class Operations:
                 f"/contacts/v4/contacts/{identifier(key)}", json_body={"Cards": cards}
             )
             return key
+        return self._post_contact(cards)
+
+    def _post_contact(self, cards):
+        from .errors import ContactCreateError
+
         result = self.api.post(
             "/contacts/v4/contacts",
             json_body={"Contacts": [{"Cards": cards}], "Overwrite": 0, "Labels": 0},
             accept_multiple=True,
         )
-        return identifier(result["Responses"][0]["Response"]["Contact"]["ID"])
+        # HTTP success can still contain a per-contact rejection. Never echo
+        # Response.Error or the submitted card, even when the response is malformed.
+        if not isinstance(result, dict):
+            raise ContactCreateError()
+        if result.get("Code") not in (None, 1000, 1001):
+            raise ContactCreateError(result["Code"])
+        rows = result.get("Responses")
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise ContactCreateError()
+        response = rows[0].get("Response")
+        if not isinstance(response, dict):
+            raise ContactCreateError(rows[0].get("Code"))
+        if response.get("Code") not in (None, 1000) or response.get("Error"):
+            raise ContactCreateError(response.get("Code"))
+        contact = response.get("Contact")
+        if not isinstance(contact, dict):
+            raise ContactCreateError()
+        try:
+            return identifier(contact.get("ID"))
+        except ProtonError:
+            raise ContactCreateError() from None
 
     def read_ical(self, calendar_id, event_id):
         from .client import _snapshot

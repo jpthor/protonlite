@@ -318,3 +318,44 @@ def test_reject_unsafe_rule_and_invalid_time():
     for rule in ("FREQ=WEEKLY\nATTENDEE:x", "FREQ=DAILY;INTERVAL=0", "FREQ=SECONDLY"):
         with pytest.raises(ProtonError):
             calendar.validate_rule(rule, None)
+
+
+@pytest.mark.parametrize("email", ["", "item1.EMAIL;PREF=1:test@example.org\r\n"])
+def test_create_imported_card_matches_native_format(email):
+    client = ProtonMail(Mock())
+    client._user_keys = Mock(return_value=[object()])
+    client.api.post.return_value = {"Code": 1001, "Responses": [
+        {"Response": {"Code": 1000, "Contact": {"ID": "new"}}}
+    ]}
+    card = ("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:stable\r\nFN:Test\r\n"
+            + email + "TEL:123\r\nEND:VCARD\r\n")
+    with patch.object(contacts, "make_cards", return_value=["signed", "encrypted"]) as pack:
+        assert client.save_vcard(card) == "new"
+        assert pack.call_args.args[:2] == contacts.build_contact_cards(
+            name="Test", emails=["test@example.org"] if email else [], phones=["123"], uid="stable"
+        )
+    client.api.post.assert_called_once_with(
+        "/contacts/v4/contacts",
+        json_body={"Contacts": [{"Cards": ["signed", "encrypted"]}], "Overwrite": 0, "Labels": 0},
+        accept_multiple=True,
+    )
+
+
+@pytest.mark.parametrize("payload,code", [
+    ({"Code": 1001, "Responses": [{"Response": {"Code": 2001, "Error": "private", "Contact": {"ID": "bad"}}}]}, 2001),
+    ({"Code": 1001, "Responses": []}, None),
+    ({"Responses": [{"Response": {"Code": 1000, "Contact": {}}}]}, None),
+    ({"Responses": [{"Response": {"Code": "private"}}]}, None),
+    ({"Responses": [{"Response": {"Contact": {"ID": "bad/id"}}}]}, None),
+    ({"Responses": [{}, {}]}, None),
+])
+def test_contact_rejection_does_not_leak_or_repeat(payload, code):
+    from protonlite.errors import ContactCreateError
+
+    client = ProtonMail(Mock())
+    client.api.post.return_value = payload
+    with pytest.raises(ContactCreateError) as caught:
+        client._post_contact([])
+    assert caught.value.code == code
+    assert "private" not in str(caught.value)
+    client.api.post.assert_called_once()
