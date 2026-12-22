@@ -63,6 +63,27 @@ def filename(value):
     return value
 
 
+def event_times(args):
+    from zoneinfo import ZoneInfo
+
+    if not args.get("timezone"):
+        return times(args)
+    zone = ZoneInfo(args["timezone"])
+
+    def local(value):
+        if not re.fullmatch(r"[0-9]{8}T[0-9]{6}", value):
+            raise ValueError()
+        result = dt.datetime.strptime(value, "%Y%m%dT%H%M%S").replace(tzinfo=zone)
+        if result.astimezone(dt.timezone.utc).astimezone(zone) != result:
+            raise ValueError()
+        return result
+
+    start, end = local(args["start"]), local(args["end"])
+    if not 0 < end.timestamp() - start.timestamp() <= 31 * 86400:
+        raise ValueError()
+    return start, end
+
+
 def times(args):
     start, end = [
         dt.datetime.fromtimestamp(window(args[k]), dt.timezone.utc)
@@ -595,10 +616,11 @@ class ProtonProvider:
             )
             return {"created": True}
         if name == "create_event":
-            start, end = times(args)
+            start, end = event_times(args)
             result = self.client.create_event(
                 self.calendar_id(args.get("calendar", "default")),
                 summary=field(args["title"]),
+                rrule=args.get("rrule", ""),
                 start=start,
                 end=end,
                 location=field(args.get("location") or " ").strip(),
