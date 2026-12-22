@@ -21,7 +21,7 @@ Wire formats follow Proton's open-source WebClients declarations for [messages](
 
 ## Scoped provider API
 
-Version 0.4.0+jpthor.4 includes the standalone Python package `protonlite_provider`. It runs without VultiMail or MCP. Use an existing private session and the stable user ID from trusted setup. The application supplies an allowlist of services, folders, addresses and grants. Keep it separate from untrusted request arguments.
+Version 0.4.0+jpthor.5 includes the standalone Python package `protonlite_provider`. It runs without VultiMail or MCP. Use an existing private session and the stable user ID from trusted setup. The application supplies an allowlist of services, folders, addresses and grants. Keep it separate from untrusted request arguments.
 
 ```python
 from protonlite_provider.provider import ProtonProvider
@@ -42,3 +42,5 @@ Use one instance per account and serialize requests. Handles and cleanup preview
 The operation map in `protonlite_provider/scope.py` defines grants. Calendar requires a selected calendar ID, Drive requires an approved root and outgoing mail requires approved senders. Storage uses the existing VultiMail Versions and VultiMail Recovery folder names for compatibility.
 
 For independent alias management install the `simplelogin` extra and use `protonlite_provider.simplelogin.API` with a separate owner-provided SimpleLogin API key. A Proton session does not authorize alias access.
+
+Set the trusted policy's `drive_root` to `/` to select the account's Drive root. A nonempty relative path restricts access to a folder. The tree grant controls descent in either case. Tool paths must remain relative.

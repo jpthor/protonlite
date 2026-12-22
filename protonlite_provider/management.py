@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import posixpath
 import re
 import secrets
 import time
@@ -304,7 +305,7 @@ class Native:
             if directory
             else ident(row["revision_id"]),
         }
-        return self.reader.drive_folder(parent) + "/" + name, guard
+        return posixpath.join(self.reader.drive_folder(parent), name), guard
 
     def replace_file(self, path, etag, data, mime):
         # Preserve the original before replacement. Never erase it on a failed or ambiguous upload.
@@ -322,7 +323,7 @@ class Native:
         parent, name = self.destination(destination)
         src, guard = self.item(path, etag, directory)
         drive = self.client.drive()
-        if parent == src.rsplit("/", 1)[0]:
+        if parent == posixpath.dirname(src):
             drive.rename(src, name, **guard)
         else:
             drive.move(src, parent, new_name=name, **guard)

@@ -5,6 +5,7 @@ from collections import OrderedDict
 import datetime as dt
 import hashlib
 import os
+import posixpath
 import re
 import secrets
 from pathlib import Path
@@ -202,12 +203,13 @@ class ProtonProvider:
         return {"accepted": True}
 
     def drive_folder(self, folder):
-        root = safe_root(self.policy["drive_root"])
+        configured = self.policy["drive_root"]
+        root = "" if configured == "/" else safe_root(configured)
         if folder == "":
             return root
         if "tree" not in self.policy.get("grants", []):
             raise PermissionError()
-        return safe_root(root + "/" + safe_root(folder))
+        return safe_root(posixpath.join(root, safe_root(folder)))
 
     def split_path(self, path):
         folder, _, name = safe_root(path).rpartition("/")
@@ -227,7 +229,7 @@ class ProtonProvider:
             raise ValueError()
         revision = matches[0]["revision_id"]
         return self.client.drive().download(
-            self.policy["drive_root"] + "/" + path,
+            posixpath.join(self.drive_folder(folder), name),
             size_limit=MAX_BYTES,
             expected_revision=revision,
         )
@@ -473,7 +475,7 @@ class ProtonProvider:
             or self.file_handle(matches[0], folder).get("file_id") != args["file_id"]
         ):
             raise ValueError()
-        full = self.drive_folder(folder) + "/" + path
+        full = posixpath.join(self.drive_folder(folder), path)
         guard = dict(
             expected_link=matches[0]["link_id"],
             expected_revision=matches[0]["revision_id"],
