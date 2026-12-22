@@ -1177,16 +1177,7 @@ class ProtonMail(Operations):
             name=name, emails=emails, phones=phones, org=org, title=title, note=note
         )
         cards = _contacts.make_cards(signed_vcard, private_vcard, self._user_keys()[0])
-        payload = self.api.post(
-            "/contacts/v4/contacts",
-            json_body={"Contacts": [{"Cards": cards}], "Overwrite": 0, "Labels": 0},
-            accept_multiple=True,
-        )
-        for item in payload.get("Responses", []):
-            created = (item.get("Response") or {}).get("Contact") or {}
-            if created.get("ID"):
-                return created["ID"]
-        raise ProtonError(f"the contact was not created ({payload.get('Responses')})")
+        return self._post_contact(cards)
 
     def update_contact(
         self,
