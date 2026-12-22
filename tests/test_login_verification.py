@@ -133,3 +133,42 @@ def test_a_deadline_still_in_hand_signs_in(make_server, tmp_path):
     server = make_server(bind_tokens=True, expires_in=600)
     _sign_in(server, tmp_path)
     assert server.accepted == ["tok-1"]
+
+
+@pytest.mark.parametrize("enabled", [0, 1, 3])
+def test_verification_headers_end_at_authentication(make_server, tmp_path, enabled):
+    server = make_server(bind_tokens=True)
+    original = server.handle
+    sequence = []
+
+    def handle(session, method, url, kwargs):
+        path = url.split("/api", 1)[1]
+        sequence.append(path)
+        headers = {**session.headers, **kwargs["headers"]}
+        if (method, path) == AUTH:
+            assert kwargs["allow_redirects"] is False
+        if (method, path) != AUTH:
+            assert "x-pm-human-verification-token" not in headers
+            assert "x-pm-human-verification-token-type" not in headers
+        if path == "/core/v4/keys/salts":
+            assert method == "GET"
+            assert kwargs["params"] is None and kwargs["json"] is None
+            assert headers["x-pm-uid"] == "uid"
+            assert headers["Authorization"] == "Bearer access"
+        response = original(session, method, url, kwargs)
+        if (method, path) == AUTH and response.status_code == 200:
+            response.json()["2FA"]["Enabled"] = enabled
+        return response
+
+    server.handle = handle
+
+    def prompt():
+        sequence.append("prompt")
+        return server.totp_code
+
+    _sign_in(server, tmp_path, totp_code="", totp_prompt=prompt)
+    assert sequence == [
+        "/auth/v4/info", "/auth/v4", "/auth/v4",
+        *(["prompt", "/auth/v4/2fa"] if enabled else []),
+        "/core/v4/keys/salts", "/core/v4/users",
+    ]

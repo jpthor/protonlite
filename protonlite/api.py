@@ -173,6 +173,7 @@ class ProtonAPI:
         self.timeout = timeout
         self.session = session or Session()
         self._on_session_change = on_session_change
+        self._verification: dict[str, str] = {}
         self._http = requests.Session()
         self._http.headers.update(
             {
@@ -186,13 +187,11 @@ class ProtonAPI:
     # -- plumbing ---------------------------------------------------------
 
     def set_verification_token(self, token: str, method: str = "captcha") -> None:
-        """Carry a verification token a person already completed into later requests.
-
-        Header names are Proton's own (``manager_auth.go``). The token comes
-        from the page Proton points at in :class:`HumanVerificationRequired`.
-        """
-        self._http.headers["x-pm-human-verification-token"] = token
-        self._http.headers["x-pm-human-verification-token-type"] = method
+        """Attach a completed verification to the next login POST only."""
+        self._verification = {
+            "x-pm-human-verification-token": token,
+            "x-pm-human-verification-token-type": method,
+        }
 
     def _auth_headers(self) -> dict[str, str]:
         if not self.session.authenticated:
@@ -214,9 +213,15 @@ class ProtonAPI:
         _retry: bool = True,
     ) -> dict[str, Any]:
         headers = self._auth_headers() if authenticated else {}
+        login_post = method == "POST" and path == "/auth/v4"
+        if login_post:
+            # Consume before I/O. Neither failures nor redirects may replay the token.
+            headers.update(self._verification)
+            self._verification = {}
         response = self._http.request(
             method,
             f"{self.host}{path}",
+            allow_redirects=not login_post,
             json=json_body,
             params=params,
             headers=headers,
