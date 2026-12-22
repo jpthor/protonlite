@@ -211,6 +211,7 @@ class ProtonAPI:
         authenticated: bool = True,
         accept_multiple: bool = False,
         _retry: bool = True,
+        retry_contact_batch: bool = False,
         _login_verification: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         headers = self._auth_headers() if authenticated else {}
@@ -237,8 +238,23 @@ class ProtonAPI:
         )
 
         if response.status_code == 429:
-            delay = int(response.headers.get("Retry-After", "5"))
-            if _retry and method == "GET" and 0 <= delay <= 30:
+            try:
+                delay = int(response.headers.get("Retry-After", "5"))
+            except (TypeError, ValueError):
+                raise APIError(429, None, "Invalid Retry-After") from None
+            retryable = method == "GET"
+            if (retry_contact_batch and method == "POST" and path == "/contacts/v4/contacts"
+                    and isinstance(json_body, dict) and json_body.get("Overwrite") == 0
+                    and accept_multiple):
+                # A per-item result can indicate a partial write, even on HTTP 429.
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = None
+                retryable = (isinstance(body, dict) and "Responses" not in body
+                             and "Contact" not in body and "Contacts" not in body
+                             and body.get("Code") not in (1000, 1001))
+            if _retry and retryable and 0 <= delay <= 30:
                 time.sleep(delay)
                 return self.request(
                     method,

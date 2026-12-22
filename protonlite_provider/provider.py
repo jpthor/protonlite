@@ -129,7 +129,8 @@ class ProtonProvider:
         token = secrets.token_urlsafe(24)
         self.handles[pair] = token
         self.lookup[token] = pair
-        if len(self.handles) > 4096:
+        # A complete contact index must stay addressable through paginated verification.
+        if len(self.handles) > 16384:
             del self.lookup[self.handles.popitem(last=False)[1]]
         return token
 

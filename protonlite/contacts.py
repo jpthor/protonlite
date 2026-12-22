@@ -154,15 +154,22 @@ def _encrypt_to_user(text: str, bundle) -> str:
         return str(_send._encrypt_with(bundle.armored, message, os.urandom(32)))
 
 
-def make_cards(signed_vcard: str, private_vcard: str | None, user_bundle) -> list[dict]:
+def make_cards(signed_vcard: str, private_vcard: str | None, user_bundle, *, signer=None) -> list[dict]:
     """The API cards for a contact: a SIGNED card, plus an ENCRYPTED+SIGNED one."""
-    cards = [{"Type": 2, "Data": signed_vcard, "Signature": _detached_sig(signed_vcard, user_bundle)}]
+    def sign(data):
+        if signer is None:
+            return _detached_sig(data, user_bundle)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return str(signer.sign(data))
+
+    cards = [{"Type": 2, "Data": signed_vcard, "Signature": sign(signed_vcard)}]
     if private_vcard:
         cards.append(
             {
                 "Type": 3,
                 "Data": _encrypt_to_user(private_vcard, user_bundle),
-                "Signature": _detached_sig(private_vcard, user_bundle),
+                "Signature": sign(private_vcard),
             }
         )
     return cards
@@ -196,7 +203,7 @@ def read_contact(raw: dict, user_bundles, *, strict=False) -> Contact:
     return contact
 
 
-def merged_vcard(raw, user_keys):
+def merged_vcard(raw, user_keys, *, opener=None):
     """Read signed and legacy cards without imposing the writer's layout."""
     import hashlib
     from .cardedit import Card
@@ -207,7 +214,7 @@ def merged_vcard(raw, user_keys):
         kind = row["Type"]
         data = row["Data"]
         if kind in (_CARD_ENCRYPTED, _CARD_ENCRYPTED_SIGNED):
-            data = crypto.decrypt_text(data, user_keys(), textual=True)
+            data = crypto.decrypt_text(data, user_keys(), textual=True, opener=opener)
         elif kind not in (0, 2):
             raise ProtonError("Unknown contact card type.")
         card = Card(data, "VCARD")

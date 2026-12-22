@@ -373,6 +373,23 @@ class Operations:
             raise ProtonError("Inspect partially updated group.")
         return current
 
+    def export_vcards(self, rows):
+        """Share lazy key unlocks only within one bounded export page."""
+        from contextlib import ExitStack, nullcontext
+        from .contacts import merged_vcard
+
+        if not isinstance(rows, list) or len(rows) > 50:
+            raise ValueError("Invalid export page.")
+        with ExitStack() as stack:
+            keys = {}
+
+            def opener(bundle):
+                if bundle not in keys:
+                    keys[bundle] = stack.enter_context(crypto.unlocked(bundle))
+                return nullcontext(keys[bundle])
+
+            return [merged_vcard(row, self._user_keys, opener=opener) for row in rows]
+
     def read_vcard(self, key, *, for_edit=False):
         from .client import _snapshot
         from .contacts import edit_cards, merged_vcard
@@ -386,9 +403,7 @@ class Operations:
                        org=None, title=None, note=None)
         return merged_vcard(raw, self._user_keys), _snapshot(raw)
 
-    def save_vcard(self, content, key="", snapshot=""):
-        from .contacts import make_cards
-
+    def _vcard_parts(self, content, key="", snapshot=""):
         card = Card(content, "VCARD")
         (uid,) = card.values("UID")
         if (
@@ -430,11 +445,13 @@ class Operations:
         if creating_v4:
             public.append("UID:" + uid)
             private.append("UID:" + uid)
-        cards = make_cards(
-            part(public),
-            part(private) if len(private) > 2 else None,
-            self._user_keys()[0],
-        )
+        return uid, part(public), part(private) if len(private) > 2 else None
+
+    def save_vcard(self, content, key="", snapshot=""):
+        from .contacts import make_cards
+
+        _, public, private = self._vcard_parts(content, key, snapshot)
+        cards = make_cards(public, private, self._user_keys()[0])
         if key:
             self.api.put(
                 f"/contacts/v4/contacts/{identifier(key)}", json_body={"Cards": cards}
@@ -442,13 +459,55 @@ class Operations:
             return key
         return self._post_contact(cards)
 
-    def _post_contact(self, cards):
+    def create_vcards(self, vcards):
+        """Create a bounded batch, never overwriting or retrying a partial response."""
+        from .contacts import make_cards
+
+        if (not isinstance(vcards, list) or not 1 <= len(vcards) <= 100
+                or any(not isinstance(v, str) for v in vcards)
+                or sum(len(v.encode()) for v in vcards) > 2 * 1024 * 1024):
+            raise ValueError("Invalid contact batch.")
+        parts = [self._vcard_parts(v) for v in vcards]
+        if len({uid for uid, _, _ in parts}) != len(parts):
+            raise ValueError("Duplicate UID in contact batch.")
+        bundle = self._user_keys()[0]
+        # Close the signing context before HTTP, including any rate-limit wait.
+        with crypto.unlocked(bundle) as signer:
+            batch = [make_cards(public, private, bundle, signer=signer)
+                     for _, public, private in parts]
+        # Match WebClients' encryptAndSubmit.ts. The owner service serializes
+        # calls. Only the bounded POSTs overlap, after all signing is complete.
+        from concurrent.futures import ThreadPoolExecutor
         from .errors import ContactCreateError
 
+        chunks = [batch[i:i + 10] for i in range(0, len(batch), 10)]
+        wait = getattr(self, "_next_contact_group", 0) - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self._next_contact_group = time.monotonic() + len(chunks) / 9
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            # Join every in-flight write before returning, including on failure.
+            jobs = [pool.submit(self._post_contacts, chunk, retry_rate_limit=True)
+                    for chunk in chunks]
+            ids = [ident for job in jobs for ident in job.result()]
+        if len(set(ids)) != len(ids):
+            raise ContactCreateError()
+        return ids
+
+    def _post_contact(self, cards):
+        return self._post_contacts([cards])[0]
+
+    def _post_contacts(self, batch, *, retry_rate_limit=False):
+        from .errors import ContactCreateError
+
+        body = {"Contacts": [{"Cards": cards} for cards in batch], "Overwrite": 0, "Labels": 0}
+        if retry_rate_limit:
+            body["Import"] = 1
         result = self.api.post(
             "/contacts/v4/contacts",
-            json_body={"Contacts": [{"Cards": cards}], "Overwrite": 0, "Labels": 0},
+            json_body=body,
             accept_multiple=True,
+            **({"retry_contact_batch": True} if retry_rate_limit else {}),
         )
         # HTTP success can still contain a per-contact rejection. Never echo
         # Response.Error or the submitted card, even when the response is malformed.
@@ -457,11 +516,22 @@ class Operations:
         if result.get("Code") not in (None, 1000, 1001):
             raise ContactCreateError(result["Code"])
         rows = result.get("Responses")
-        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        if not isinstance(rows, list) or len(rows) != len(batch):
             raise ContactCreateError()
-        response = rows[0].get("Response")
+        ids = [self._created_contact_id(row) for row in rows]
+        if len(set(ids)) != len(ids):
+            raise ContactCreateError()
+        return ids
+
+    @staticmethod
+    def _created_contact_id(row):
+        from .errors import ContactCreateError
+
+        if not isinstance(row, dict):
+            raise ContactCreateError()
+        response = row.get("Response")
         if not isinstance(response, dict):
-            raise ContactCreateError(rows[0].get("Code"))
+            raise ContactCreateError(row.get("Code"))
         if response.get("Code") not in (None, 1000) or response.get("Error"):
             raise ContactCreateError(response.get("Code"))
         contact = response.get("Contact")

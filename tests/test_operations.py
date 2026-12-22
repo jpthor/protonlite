@@ -359,3 +359,96 @@ def test_contact_rejection_does_not_leak_or_repeat(payload, code):
     assert caught.value.code == code
     assert "private" not in str(caught.value)
     client.api.post.assert_called_once()
+
+
+def test_batch_create_sign_and_export_once_per_key():
+    from protonlite import crypto
+    from test_send import _make_key
+
+    client = ProtonMail(Mock())
+    key = _make_key("fixture@example.invalid")
+    client._user_keys = Mock(return_value=[crypto.KeyBundle("k", str(key), b"")])
+    vcards = [f"BEGIN:VCARD\nVERSION:4.0\nUID:{i}\nFN:Person\nTEL:{i}\nEND:VCARD" for i in range(5)]
+    ids = [f"id{i}" for i in range(5)]
+    client.api.post.return_value = {"Code": 1001, "Responses": [
+        {"Response": {"Code": 1000, "Contact": {"ID": ident}}} for ident in ids
+    ]}
+    with patch.object(crypto, "unlocked", wraps=crypto.unlocked) as unlock:
+        assert client.create_vcards(vcards) == ids
+        assert unlock.call_count == 1
+        client.api.post.assert_called_once()
+        body = client.api.post.call_args.kwargs["json_body"]
+        assert body["Overwrite"] == 0 and len(body["Contacts"]) == 5
+        for item in body["Contacts"]:
+            public, private = item["Cards"]
+            assert "TEL:" not in public["Data"] and "TEL:" not in private["Data"]
+            assert public["Signature"] and private["Signature"]
+        saved = client.export_vcards(body["Contacts"])
+        assert unlock.call_count == 2
+        assert all(f"TEL:{i}\r\n" in data and f"UID:{i}\r\n" in data for i, data in enumerate(saved))
+
+
+def test_batch_reject_invalid_input_and_partial_success():
+    client = ProtonMail(Mock())
+    card = "BEGIN:VCARD\nVERSION:4.0\nUID:x\nFN:X\nEND:VCARD"
+    for items in ([], [card] * 101, [card, card], ["a" * 2097153], [card, "invalid"]):
+        with pytest.raises((ValueError, ProtonError)):
+            client.create_vcards(items)
+    client.api.post.assert_not_called()
+    ok = {"Response": {"Code": 1000, "Contact": {"ID": "one"}}}
+    for results in ([ok], [ok, ok], [ok, {"Response": {"Code": 2001}}]):
+        client.api.post.reset_mock()
+        client.api.post.return_value = {"Code": 1001, "Responses": results}
+        with pytest.raises(ProtonError):
+            client._post_contacts([[], []], retry_rate_limit=True)
+        client.api.post.assert_called_once()
+
+
+@pytest.mark.parametrize("path,delay,body,retry", [
+    ("/contacts/v4/contacts", "3", {"Code": 429}, True),
+    ("/contacts/v4/contacts", "31", {"Code": 429}, False),
+    ("/contacts/v4/contacts", "3", {"Responses": [{"Response": {"Code": 1000}}]}, False),
+    ("/mail/v4/messages", "3", {"Code": 429}, False),
+])
+def test_contact_batch_throttling(path, delay, body, retry):
+    from protonlite.api import ProtonAPI
+    from protonlite.errors import APIError
+
+    api = ProtonAPI()
+    limited = Mock(status_code=429, headers={"Retry-After": delay})
+    limited.json.return_value = body
+    api._http.request = Mock(return_value=limited)
+    with patch("protonlite.api.time.sleep") as sleep, pytest.raises(APIError):
+        api.post(path, json_body={"Overwrite": 0, "Contacts": [{}]},
+                 retry_contact_batch=True, accept_multiple=True)
+    assert api._http.request.call_count == (2 if retry else 1)
+    assert sleep.call_count == int(retry)
+    if retry:
+        sleep.assert_called_once_with(3)
+
+
+def test_parallel_contact_import_groups_are_bounded_and_joined():
+    import threading
+    from contextlib import nullcontext
+
+    client = ProtonMail(Mock())
+    client._user_keys = Mock(return_value=[object()])
+    barrier = threading.Barrier(10, timeout=5)
+    vcards = [f"BEGIN:VCARD\nVERSION:4.0\nUID:{i}\nFN:Person\nEND:VCARD" for i in range(100)]
+
+    def post(path, json_body, **options):
+        assert path == "/contacts/v4/contacts"
+        assert json_body["Import"] == 1 and json_body["Overwrite"] == 0
+        assert len(json_body["Contacts"]) == 10
+        assert options == {"retry_contact_batch": True, "accept_multiple": True}
+        barrier.wait()
+        return {"Responses": [
+            {"Response": {"Code": 1000, "Contact": {"ID": row["Cards"]}}}
+            for row in json_body["Contacts"]
+        ]}
+
+    client.api.post.side_effect = post
+    with patch.object(contacts.crypto, "unlocked", return_value=nullcontext(object())), \
+         patch.object(contacts, "make_cards", side_effect=lambda public, *a, **kw: public.split("UID:")[1].splitlines()[0]):
+        assert client.create_vcards(vcards) == [str(i) for i in range(100)]
+    assert client.api.post.call_count == 10
