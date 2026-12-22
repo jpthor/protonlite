@@ -261,6 +261,14 @@ class Native:
         return {"path": path, "content": data, "etag": tag}
 
     @operation("contact_edit")
+    def create_contacts(self, vcards: list[str]) -> dict[str, object]:
+        """Create 1–25 new vCards without overwriting. Verify inventory before retrying any failure."""
+        if not {"contact_details", "contact_create"} <= set(self.policy["grants"]):
+            raise PermissionError()
+        ids = self.client.create_vcards(vcards)
+        return {"paths": [self.reader.handle("contacts", key) for key in ids]}
+
+    @operation("contact_edit")
     def save_contact(
         self, vcard: str, path: str = "", etag: str = ""
     ) -> dict[str, object]:

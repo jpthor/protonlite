@@ -93,6 +93,8 @@ def enabled(cfg, name):
         "download",
     }.issubset(grants):
         return False
+    if name == "create_contacts" and not {"contact_create", "contact_details"}.issubset(grants):
+        return False
     if name == "copy_file" and "download" not in grants:
         return False
     if name == "save_attachment" and "attachments" not in grants:
