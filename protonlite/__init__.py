@@ -17,7 +17,7 @@ from .errors import (
     TwoFactorRequired,
 )
 
-__version__ = "0.4.0+jpthor.6"
+__version__ = "0.4.0+jpthor.7"
 
 __all__ = [
     "ProtonMail",
