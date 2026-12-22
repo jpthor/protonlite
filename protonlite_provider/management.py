@@ -262,7 +262,7 @@ class Native:
 
     @operation("contact_edit")
     def create_contacts(self, vcards: list[str]) -> dict[str, object]:
-        """Create 1–25 new vCards without overwriting. Verify inventory before retrying any failure."""
+        """Create 1–100 new vCards without overwriting. Verify inventory before retrying any failure."""
         if not {"contact_details", "contact_create"} <= set(self.policy["grants"]):
             raise PermissionError()
         ids = self.client.create_vcards(vcards)

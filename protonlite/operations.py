@@ -463,7 +463,7 @@ class Operations:
         """Create a bounded batch, never overwriting or retrying a partial response."""
         from .contacts import make_cards
 
-        if (not isinstance(vcards, list) or not 1 <= len(vcards) <= 25
+        if (not isinstance(vcards, list) or not 1 <= len(vcards) <= 100
                 or any(not isinstance(v, str) for v in vcards)
                 or sum(len(v.encode()) for v in vcards) > 2 * 1024 * 1024):
             raise ValueError("Invalid contact batch.")
@@ -475,7 +475,24 @@ class Operations:
         with crypto.unlocked(bundle) as signer:
             batch = [make_cards(public, private, bundle, signer=signer)
                      for _, public, private in parts]
-        return self._post_contacts(batch, retry_rate_limit=True)
+        # Match WebClients' encryptAndSubmit.ts. The owner service serializes
+        # calls. Only the bounded POSTs overlap, after all signing is complete.
+        from concurrent.futures import ThreadPoolExecutor
+        from .errors import ContactCreateError
+
+        chunks = [batch[i:i + 10] for i in range(0, len(batch), 10)]
+        wait = getattr(self, "_next_contact_group", 0) - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self._next_contact_group = time.monotonic() + len(chunks) / 9
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            # Join every in-flight write before returning, including on failure.
+            jobs = [pool.submit(self._post_contacts, chunk, retry_rate_limit=True)
+                    for chunk in chunks]
+            ids = [ident for job in jobs for ident in job.result()]
+        if len(set(ids)) != len(ids):
+            raise ContactCreateError()
+        return ids
 
     def _post_contact(self, cards):
         return self._post_contacts([cards])[0]
@@ -483,9 +500,12 @@ class Operations:
     def _post_contacts(self, batch, *, retry_rate_limit=False):
         from .errors import ContactCreateError
 
+        body = {"Contacts": [{"Cards": cards} for cards in batch], "Overwrite": 0, "Labels": 0}
+        if retry_rate_limit:
+            body["Import"] = 1
         result = self.api.post(
             "/contacts/v4/contacts",
-            json_body={"Contacts": [{"Cards": cards} for cards in batch], "Overwrite": 0, "Labels": 0},
+            json_body=body,
             accept_multiple=True,
             **({"retry_contact_batch": True} if retry_rate_limit else {}),
         )

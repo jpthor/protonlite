@@ -391,7 +391,7 @@ def test_batch_create_sign_and_export_once_per_key():
 def test_batch_reject_invalid_input_and_partial_success():
     client = ProtonMail(Mock())
     card = "BEGIN:VCARD\nVERSION:4.0\nUID:x\nFN:X\nEND:VCARD"
-    for items in ([], [card] * 26, [card, card], ["a" * 2097153], [card, "invalid"]):
+    for items in ([], [card] * 101, [card, card], ["a" * 2097153], [card, "invalid"]):
         with pytest.raises((ValueError, ProtonError)):
             client.create_vcards(items)
     client.api.post.assert_not_called()
@@ -425,3 +425,30 @@ def test_contact_batch_throttling(path, delay, body, retry):
     assert sleep.call_count == int(retry)
     if retry:
         sleep.assert_called_once_with(3)
+
+
+def test_parallel_contact_import_groups_are_bounded_and_joined():
+    import threading
+    from contextlib import nullcontext
+
+    client = ProtonMail(Mock())
+    client._user_keys = Mock(return_value=[object()])
+    barrier = threading.Barrier(10, timeout=5)
+    vcards = [f"BEGIN:VCARD\nVERSION:4.0\nUID:{i}\nFN:Person\nEND:VCARD" for i in range(100)]
+
+    def post(path, json_body, **options):
+        assert path == "/contacts/v4/contacts"
+        assert json_body["Import"] == 1 and json_body["Overwrite"] == 0
+        assert len(json_body["Contacts"]) == 10
+        assert options == {"retry_contact_batch": True, "accept_multiple": True}
+        barrier.wait()
+        return {"Responses": [
+            {"Response": {"Code": 1000, "Contact": {"ID": row["Cards"]}}}
+            for row in json_body["Contacts"]
+        ]}
+
+    client.api.post.side_effect = post
+    with patch.object(contacts.crypto, "unlocked", return_value=nullcontext(object())), \
+         patch.object(contacts, "make_cards", side_effect=lambda public, *a, **kw: public.split("UID:")[1].splitlines()[0]):
+        assert client.create_vcards(vcards) == [str(i) for i in range(100)]
+    assert client.api.post.call_count == 10
