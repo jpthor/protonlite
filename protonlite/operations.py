@@ -487,7 +487,7 @@ class Operations:
         self._next_contact_group = time.monotonic() + len(chunks) / 9
         with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
             # Join every in-flight write before returning, including on failure.
-            jobs = [pool.submit(self._post_contacts, chunk, retry_rate_limit=True)
+            jobs = [pool.submit(self._post_contacts, chunk, contact_import=True)
                     for chunk in chunks]
             wait_for_posts(jobs)
         # All submitted jobs have finished. Keep positive acknowledgements even
@@ -496,7 +496,21 @@ class Operations:
         if failures:
             from .errors import ContactBatchError
 
-            raise ContactBatchError(failures[0], len(jobs) - len(failures), len(jobs)) from None
+            def priority(error):
+                # Never mask a permanent rejection with a concurrent timeout.
+                if getattr(error, "status", None) == 429:
+                    delay = getattr(error, "retry_after", None)
+                    return (1, delay) if delay is not None else (2, 0)
+                if type(error).__name__ in {"ReadTimeout", "ConnectTimeout", "ConnectionError"}:
+                    return (0, 0)
+                return (3, 0)
+
+            cause = max(failures, key=priority)
+            error = ContactBatchError(cause, len(jobs) - len(failures), len(jobs))
+            # One-based positions only. The importer must never replay a chunk
+            # acknowledged by Proton even if the next inventory is stale.
+            error.unconfirmed = [i for i, job in enumerate(jobs, 1) if job.exception() is not None]
+            raise error from None
         ids = [ident for job in jobs for ident in job.result()]
         if len(set(ids)) != len(ids):
             raise ContactCreateError()
@@ -505,17 +519,17 @@ class Operations:
     def _post_contact(self, cards):
         return self._post_contacts([cards])[0]
 
-    def _post_contacts(self, batch, *, retry_rate_limit=False):
+    def _post_contacts(self, batch, *, contact_import=False):
         from .errors import ContactCreateError
 
         body = {"Contacts": [{"Cards": cards} for cards in batch], "Overwrite": 0, "Labels": 0}
-        if retry_rate_limit:
+        if contact_import:
             body["Import"] = 1
         result = self.api.post(
             "/contacts/v4/contacts",
             json_body=body,
             accept_multiple=True,
-            **({"retry_contact_batch": True} if retry_rate_limit else {}),
+            **({"contact_import": True} if contact_import else {}),
         )
         # HTTP success can still contain a per-contact rejection. Never echo
         # Response.Error or the submitted card, even when the response is malformed.
