@@ -15,6 +15,18 @@ class ContactCreateError(ProtonError):
         super().__init__("Unconfirmed contact creation. Inspect inventory before retrying.")
 
 
+class ContactBatchError(ProtonError):
+    """The number of complete successful requests is a lower bound, not a write count."""
+
+    def __init__(self, cause, acknowledged, total):
+        super().__init__("Contact group incomplete. Verify inventory before resuming.")
+        self.failure = type(cause).__name__
+        self.status = getattr(cause, "status", None)
+        self.code = getattr(cause, "code", None)
+        self.acknowledged = acknowledged
+        self.total = total
+
+
 class AuthError(ProtonError):
     """The credentials were rejected."""
 
