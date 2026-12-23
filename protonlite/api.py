@@ -227,6 +227,11 @@ class ProtonAPI:
             headers["x-pm-human-verification-token"] = token
             headers["x-pm-human-verification-token-type"] = kind
             _retry = False
+        # Keep normal account operations on their configured timeout. A contact
+        # import can spend longer on server-side processing after the upload.
+        contact_batch = (retry_contact_batch and method == "POST"
+                         and path == "/contacts/v4/contacts" and accept_multiple
+                         and isinstance(json_body, dict) and json_body.get("Overwrite") == 0)
         response = self._http.request(
             method,
             f"{self.host}{path}",
@@ -234,7 +239,7 @@ class ProtonAPI:
             json=json_body,
             params=params,
             headers=headers,
-            timeout=self.timeout,
+            timeout=(min(10, self.timeout), 45) if contact_batch else self.timeout,
         )
 
         if response.status_code == 429:
@@ -243,9 +248,7 @@ class ProtonAPI:
             except (TypeError, ValueError):
                 raise APIError(429, None, "Invalid Retry-After") from None
             retryable = method == "GET"
-            if (retry_contact_batch and method == "POST" and path == "/contacts/v4/contacts"
-                    and isinstance(json_body, dict) and json_body.get("Overwrite") == 0
-                    and accept_multiple):
+            if contact_batch:
                 # A per-item result can indicate a partial write, even on HTTP 429.
                 try:
                     body = response.json()
@@ -263,6 +266,7 @@ class ProtonAPI:
                     params=params,
                     authenticated=authenticated,
                     accept_multiple=accept_multiple,
+                    retry_contact_batch=contact_batch,
                     _retry=False,
                 )
             raise APIError(429, None, f"rate limited; retry in {delay}s")

@@ -452,3 +452,48 @@ def test_parallel_contact_import_groups_are_bounded_and_joined():
          patch.object(contacts, "make_cards", side_effect=lambda public, *a, **kw: public.split("UID:")[1].splitlines()[0]):
         assert client.create_vcards(vcards) == [str(i) for i in range(100)]
     assert client.api.post.call_count == 10
+
+
+def test_contact_import_timeout_survives_throttle_and_stays_scoped():
+    from protonlite.api import ProtonAPI
+    from requests.exceptions import ReadTimeout
+
+    api = ProtonAPI(timeout=10)
+    limited = Mock(status_code=429, headers={"Retry-After": "1"})
+    limited.json.return_value = {"Code": 429}
+    api._http.request = Mock(side_effect=[limited, ReadTimeout(), ReadTimeout()])
+    with patch("protonlite.api.time.sleep"), pytest.raises(ReadTimeout):
+        api.post("/contacts/v4/contacts", json_body={"Overwrite": 0, "Contacts": [{}]},
+                 accept_multiple=True, retry_contact_batch=True)
+    with pytest.raises(ReadTimeout):
+        api.get("/contacts/v4/contacts")
+    assert [c.kwargs["timeout"] for c in api._http.request.call_args_list] == [
+        (10, 45), (10, 45), 10
+    ]
+
+
+def test_one_timed_out_post_preserves_other_acknowledgements():
+    from contextlib import nullcontext
+    from protonlite.errors import ContactBatchError
+    from requests.exceptions import ReadTimeout
+    from threading import Barrier
+
+    client = ProtonMail(Mock())
+    client._user_keys = Mock(return_value=[object()])
+    barrier = Barrier(10, timeout=5)
+    vcards = [f"BEGIN:VCARD\nVERSION:4.0\nUID:{i}\nFN:Person\nEND:VCARD" for i in range(100)]
+
+    def post(chunk, **kwargs):
+        barrier.wait()
+        if chunk[0] == "0":
+            raise ReadTimeout("private endpoint")
+        return chunk
+
+    client._post_contacts = Mock(side_effect=post)
+    with patch.object(contacts.crypto, "unlocked", return_value=nullcontext(object())), \
+         patch.object(contacts, "make_cards", side_effect=lambda public, *a, **kw: public.split("UID:")[1].splitlines()[0]), \
+         pytest.raises(ContactBatchError) as caught:
+        client.create_vcards(vcards)
+    assert client._post_contacts.call_count == 10
+    assert (caught.value.acknowledged, caught.value.total) == (9, 10)
+    assert caught.value.failure == "ReadTimeout" and "private" not in str(caught.value)

@@ -477,7 +477,7 @@ class Operations:
                      for _, public, private in parts]
         # Match WebClients' encryptAndSubmit.ts. The owner service serializes
         # calls. Only the bounded POSTs overlap, after all signing is complete.
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, wait as wait_for_posts
         from .errors import ContactCreateError
 
         chunks = [batch[i:i + 10] for i in range(0, len(batch), 10)]
@@ -489,7 +489,15 @@ class Operations:
             # Join every in-flight write before returning, including on failure.
             jobs = [pool.submit(self._post_contacts, chunk, retry_rate_limit=True)
                     for chunk in chunks]
-            ids = [ident for job in jobs for ident in job.result()]
+            wait_for_posts(jobs)
+        # All submitted jobs have finished. Keep positive acknowledgements even
+        # when a different request timed out. No failed request is replayed here.
+        failures = [error for job in jobs if (error := job.exception()) is not None]
+        if failures:
+            from .errors import ContactBatchError
+
+            raise ContactBatchError(failures[0], len(jobs) - len(failures), len(jobs)) from None
+        ids = [ident for job in jobs for ident in job.result()]
         if len(set(ids)) != len(ids):
             raise ContactCreateError()
         return ids

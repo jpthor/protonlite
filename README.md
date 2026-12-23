@@ -1,6 +1,6 @@
 # VultiMail downstream build
 
-This fork is based on upstream 0.4.0. VultiMail pins a separate distribution version, `0.4.0+jpthor.10`. See [downstream changes](VULTIMAIL.md) for compatibility and security differences. The upstream README below describes the original release, including features restricted in this fork.
+This fork is based on upstream 0.4.0. VultiMail pins a separate distribution version, `0.4.0+jpthor.11`. See [downstream changes](VULTIMAIL.md) for compatibility and security differences. The upstream README below describes the original release, including features restricted in this fork.
 
 <!-- mcp-name: io.github.Maytrella007/protonlite -->
 
