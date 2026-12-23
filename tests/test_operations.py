@@ -400,31 +400,33 @@ def test_batch_reject_invalid_input_and_partial_success():
         client.api.post.reset_mock()
         client.api.post.return_value = {"Code": 1001, "Responses": results}
         with pytest.raises(ProtonError):
-            client._post_contacts([[], []], retry_rate_limit=True)
+            client._post_contacts([[], []], contact_import=True)
         client.api.post.assert_called_once()
 
 
-@pytest.mark.parametrize("path,delay,body,retry", [
-    ("/contacts/v4/contacts", "3", {"Code": 429}, True),
-    ("/contacts/v4/contacts", "31", {"Code": 429}, False),
-    ("/contacts/v4/contacts", "3", {"Responses": [{"Response": {"Code": 1000}}]}, False),
-    ("/mail/v4/messages", "3", {"Code": 429}, False),
+@pytest.mark.parametrize("method,path", [
+    ("GET", "/contacts/v4/contacts/export"),
+    ("GET", "/contacts/v4/contacts"),
+    ("POST", "/contacts/v4/contacts"),
+    ("POST", "/mail/v4/messages"),
 ])
-def test_contact_batch_throttling(path, delay, body, retry):
-    from protonlite.api import ProtonAPI
+def test_throttle_delay_reaches_importer_without_replaying(method, path):
+    from protonlite.api import ProtonAPI, retry_after_seconds
     from protonlite.errors import APIError
 
     api = ProtonAPI()
-    limited = Mock(status_code=429, headers={"Retry-After": delay})
-    limited.json.return_value = body
-    api._http.request = Mock(return_value=limited)
-    with patch("protonlite.api.time.sleep") as sleep, pytest.raises(APIError):
-        api.post(path, json_body={"Overwrite": 0, "Contacts": [{}]},
-                 retry_contact_batch=True, accept_multiple=True)
-    assert api._http.request.call_count == (2 if retry else 1)
-    assert sleep.call_count == int(retry)
-    if retry:
-        sleep.assert_called_once_with(3)
+    api._http.request = Mock(return_value=Mock(status_code=429, headers={"Retry-After": "7"}))
+    with patch("protonlite.api.time.sleep") as sleep, pytest.raises(APIError) as caught:
+        api.request(method, path, json_body={"Overwrite": 0, "Contacts": [{}]},
+                    contact_import=True, accept_multiple=True)
+    api._http.request.assert_called_once()
+    sleep.assert_not_called()
+    assert caught.value.status == 429 and caught.value.retry_after == 7
+    assert retry_after_seconds(None) == 5
+    assert retry_after_seconds("-1") is None
+    assert retry_after_seconds("3600") == 3600
+    with patch("protonlite.api.time.time", return_value=5):
+        assert retry_after_seconds("Thu, 01 Jan 1970 00:00:12 GMT") == 7
 
 
 def test_parallel_contact_import_groups_are_bounded_and_joined():
@@ -440,7 +442,7 @@ def test_parallel_contact_import_groups_are_bounded_and_joined():
         assert path == "/contacts/v4/contacts"
         assert json_body["Import"] == 1 and json_body["Overwrite"] == 0
         assert len(json_body["Contacts"]) == 10
-        assert options == {"retry_contact_batch": True, "accept_multiple": True}
+        assert options == {"contact_import": True, "accept_multiple": True}
         barrier.wait()
         return {"Responses": [
             {"Response": {"Code": 1000, "Contact": {"ID": row["Cards"]}}}
@@ -454,21 +456,19 @@ def test_parallel_contact_import_groups_are_bounded_and_joined():
     assert client.api.post.call_count == 10
 
 
-def test_contact_import_timeout_survives_throttle_and_stays_scoped():
+def test_contact_import_timeout_stays_scoped():
     from protonlite.api import ProtonAPI
     from requests.exceptions import ReadTimeout
 
     api = ProtonAPI(timeout=10)
-    limited = Mock(status_code=429, headers={"Retry-After": "1"})
-    limited.json.return_value = {"Code": 429}
-    api._http.request = Mock(side_effect=[limited, ReadTimeout(), ReadTimeout()])
+    api._http.request = Mock(side_effect=[ReadTimeout(), ReadTimeout()])
     with patch("protonlite.api.time.sleep"), pytest.raises(ReadTimeout):
         api.post("/contacts/v4/contacts", json_body={"Overwrite": 0, "Contacts": [{}]},
-                 accept_multiple=True, retry_contact_batch=True)
+                 accept_multiple=True, contact_import=True)
     with pytest.raises(ReadTimeout):
         api.get("/contacts/v4/contacts")
     assert [c.kwargs["timeout"] for c in api._http.request.call_args_list] == [
-        (10, 45), (10, 45), 10
+        (10, 45), 10
     ]
 
 
@@ -496,4 +496,25 @@ def test_one_timed_out_post_preserves_other_acknowledgements():
         client.create_vcards(vcards)
     assert client._post_contacts.call_count == 10
     assert (caught.value.acknowledged, caught.value.total) == (9, 10)
+    assert caught.value.unconfirmed == [1]
     assert caught.value.failure == "ReadTimeout" and "private" not in str(caught.value)
+
+
+@pytest.mark.parametrize("permanent", [True, False])
+def test_group_picks_longest_throttle_but_never_masks_permanent_failure(permanent):
+    from contextlib import nullcontext
+    from protonlite.errors import ContactBatchError, APIError
+    from requests.exceptions import ReadTimeout
+
+    client = ProtonMail(Mock())
+    client._user_keys = Mock(return_value=[object()])
+    vcards = [f"BEGIN:VCARD\nVERSION:4.0\nUID:{i}\nFN:Person\nEND:VCARD" for i in range(30)]
+    client._post_contacts = Mock(side_effect=[
+        APIError(429, None, "", retry_after=4), APIError(429, None, "", retry_after=42),
+        APIError(403, None, "") if permanent else ReadTimeout(),
+    ])
+    with patch.object(contacts.crypto, "unlocked", return_value=nullcontext(object())), \
+         patch.object(contacts, "make_cards", return_value=[]), pytest.raises(ContactBatchError) as caught:
+        client.create_vcards(vcards)
+    assert caught.value.status == (403 if permanent else 429)
+    assert caught.value.retry_after == (None if permanent else 42)

@@ -156,6 +156,24 @@ def _offered_method(methods: list[str]) -> str:
     return methods[0]
 
 
+def retry_after_seconds(value):
+    """Parse Retry-After delta seconds or an HTTP date. Never shorten a long wait."""
+    from email.utils import parsedate_to_datetime
+    from math import ceil
+
+    if value is None:
+        return 5
+    try:
+        if re.fullmatch(r"[0-9]+", value.strip()):
+            return int(value)
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return max(0, ceil(date.timestamp() - time.time()))
+    except (AttributeError, OverflowError, TypeError, ValueError, OSError):
+        pass
+    return None
+
+
 class ProtonAPI:
     """A thin, synchronous Proton API client."""
 
@@ -211,7 +229,7 @@ class ProtonAPI:
         authenticated: bool = True,
         accept_multiple: bool = False,
         _retry: bool = True,
-        retry_contact_batch: bool = False,
+        contact_import: bool = False,
         _login_verification: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         headers = self._auth_headers() if authenticated else {}
@@ -229,7 +247,7 @@ class ProtonAPI:
             _retry = False
         # Keep normal account operations on their configured timeout. A contact
         # import can spend longer on server-side processing after the upload.
-        contact_batch = (retry_contact_batch and method == "POST"
+        contact_batch = (contact_import and method == "POST"
                          and path == "/contacts/v4/contacts" and accept_multiple
                          and isinstance(json_body, dict) and json_body.get("Overwrite") == 0)
         response = self._http.request(
@@ -243,33 +261,17 @@ class ProtonAPI:
         )
 
         if response.status_code == 429:
-            try:
-                delay = int(response.headers.get("Retry-After", "5"))
-            except (TypeError, ValueError):
-                raise APIError(429, None, "Invalid Retry-After") from None
-            retryable = method == "GET"
-            if contact_batch:
-                # A per-item result can indicate a partial write, even on HTTP 429.
-                try:
-                    body = response.json()
-                except ValueError:
-                    body = None
-                retryable = (isinstance(body, dict) and "Responses" not in body
-                             and "Contact" not in body and "Contacts" not in body
-                             and body.get("Code") not in (1000, 1001))
-            if _retry and retryable and 0 <= delay <= 30:
+            delay = retry_after_seconds(response.headers.get("Retry-After"))
+            # Contact inventory pages have their own bounded backoff outside the
+            # serialized owner service. Never replay an import POST here.
+            inventory = path.startswith("/contacts/v4/contacts") and not path.endswith("/emails")
+            if _retry and method == "GET" and not inventory and delay is not None and delay <= 30:
                 time.sleep(delay)
                 return self.request(
-                    method,
-                    path,
-                    json_body=json_body,
-                    params=params,
-                    authenticated=authenticated,
-                    accept_multiple=accept_multiple,
-                    retry_contact_batch=contact_batch,
-                    _retry=False,
+                    method, path, json_body=json_body, params=params,
+                    authenticated=authenticated, accept_multiple=accept_multiple, _retry=False,
                 )
-            raise APIError(429, None, f"rate limited; retry in {delay}s")
+            raise APIError(429, None, "Rate limited", retry_after=delay)
 
         try:
             payload = response.json()
