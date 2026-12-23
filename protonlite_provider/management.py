@@ -99,6 +99,21 @@ class Native:
         """Preview eligible Spam messages. Report count and get explicit owner approval before submitting preview once. Inspect after failure."""
         return self.cleanup("Spam", confirmation)
 
+    @operation("rsvp", read=True)
+    def review_invitation(self, event_id: str) -> dict[str, object]:
+        """Read one stored event for RSVP without requiring permission to edit events."""
+        calendar, ident = self.reader.event_ref(event_id)
+        row, snapshot = self.client.review_event(calendar, ident)
+        if row.id != ident or not snapshot:
+            raise ValueError("Invalid event review.")
+        return {
+            "title": row.title,
+            "organizer": row.organizer,
+            "start_epoch": row.start,
+            "end_epoch": row.end,
+            "snapshot": snapshot,
+        }
+
     @operation("rsvp")
     def rsvp_event(
         self, event_id: str, snapshot: str, attendee: str, response: str

@@ -174,3 +174,85 @@ def test_invalid_contact_pages_never_read_the_index(values):
     with pytest.raises(ValueError):
         account.dispatch("list_contact_ids", values)
     client.list_contact_ids.assert_not_called()
+
+
+def test_mail_example_without_unread():
+    client = Mock()
+    client.list_messages.return_value = []
+    account = provider.ProtonProvider(client, {"folders": ["INBOX"], "blocked_senders": []})
+    assert account.dispatch("mail", {"folder": "INBOX", "limit": 5})["messages"] == []
+    assert client.list_messages.call_args.kwargs["unread_only"] is False
+
+
+def test_rsvp_grant_can_review_without_editing():
+    client = Mock()
+    client.list_calendars.return_value = [{"ID": "cal"}]
+    item = SimpleNamespace(
+        id="e", title="Meeting", start=10, end=20, full_day=False, organizer="Organizer"
+    )
+    client.list_events.return_value = [item]
+    client.review_event.return_value = (item, "tag")
+    account = provider.ProtonProvider(
+        client,
+        {
+            "calendar_id": "cal",
+            "services": ["calendar"],
+            "grants": ["rsvp"],
+            "senders": ["me@example.org"],
+        },
+    )
+    result = account.dispatch(
+        "calendar", {"limit": 1, "start": "20270101T000000Z", "end": "20270102T000000Z"}
+    )
+    row = result["items"][0]
+    client.review_event.assert_not_called()
+    review = account.dispatch("review_invitation", {"event_id": row["event_id"]})
+    assert review["snapshot"] == "tag" and review["organizer"] == "Organizer"
+    with pytest.raises(PermissionError):
+        account.dispatch(
+            "update_event", {"event_id": row["event_id"], "snapshot": "tag", "title": "New"}
+        )
+    account.dispatch(
+        "rsvp_event",
+        {
+            "event_id": row["event_id"],
+            "snapshot": "tag",
+            "attendee": "me@example.org",
+            "response": "ACCEPTED",
+        },
+    )
+    client.rsvp_event.assert_called_once_with("cal", "e", "me@example.org", "ACCEPTED", "tag")
+    client.update_event.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["none", "source", "target"])
+def test_protect_preserves_both_paths_if_changed(tmp_path, monkeypatch, change):
+    from protonlite import api
+
+    source = tmp_path / "fixture.json"
+    source.write_bytes(b"fixture")
+    target = tmp_path / "fixture.gpg"
+
+    def save(data, path):
+        path.write_bytes(b"example")
+        if change == "source":
+            source.write_bytes(b"changed")
+        if change == "target":
+            target.write_bytes(b"existing")
+
+    monkeypatch.setattr(api, "_gpg", Mock(), raising=False)
+    monkeypatch.setattr(api, "write_session", save)
+    monkeypatch.setattr(
+        api, "read_session", lambda path: path.read_bytes() if path == source else b"fixture"
+    )
+    if change == "none":
+        provider.protect(source, target)
+        assert target.read_bytes() == b"example"
+    else:
+        with pytest.raises((PermissionError, FileExistsError)):
+            provider.protect(source, target)
+        if change == "target":
+            assert target.read_bytes() == b"existing"
+        else:
+            assert not target.exists()
+    assert source.read_bytes() == (b"changed" if change == "source" else b"fixture")

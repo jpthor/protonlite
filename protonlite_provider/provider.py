@@ -718,7 +718,7 @@ class ProtonProvider:
         self,
         folder,
         limit,
-        unread,
+        unread=False,
         query="",
         after_id="",
         page=0,
@@ -832,6 +832,10 @@ class ProtonProvider:
         rows = self.client.list_events(selected, start=lo, end=hi, limit=offset + limit + 1)[
             offset:
         ]
+
+        with_handles = rules.enabled(self.policy, "get_event") or rules.enabled(
+            self.policy, "rsvp_event"
+        )
         return {
             "items": [
                 {
@@ -841,7 +845,7 @@ class ProtonProvider:
                     "all_day": bool(e.full_day),
                     **(
                         {"event_id": self.handle(("calendar", calendar, selected), e.id)}
-                        if rules.enabled(self.policy, "get_event")
+                        if with_handles
                         else {}
                     ),
                 }
@@ -995,7 +999,8 @@ def restrict_transport(http, grants=()):
 
 
 def protect(original_path, target):
-    """Migrate a legacy session to a verified, encrypted file."""
+    """Make a verified encrypted copy without removing or overwriting either path."""
+    from tempfile import TemporaryDirectory
     from protonlite.api import read_session, write_session
 
     target = Path(target)
@@ -1007,14 +1012,13 @@ def protect(original_path, target):
     if not hasattr(api, "_gpg"):
         raise RuntimeError("This client does not support encrypted session storage.")
     original = read_session(original_path)
-    write_session(original, target)
-    try:
-        if read_session(target) != original:
-            raise PermissionError()
-    except Exception:
-        target.unlink(missing_ok=True)
-        raise
-    original_path.unlink()
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=target.parent) as directory:
+        candidate = Path(directory) / target.name
+        write_session(original, candidate)
+        if read_session(candidate) != original or read_session(original_path) != original:
+            raise PermissionError("Session changed during migration.")
+        os.link(candidate, target)
 
 
 def check_features(client_type, grants):

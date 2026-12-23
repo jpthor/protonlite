@@ -36,7 +36,7 @@ groups, batch imports, calendar edits, scheduling and Drive. The provider checks
 grant dependencies at session setup and checks the batch API before submission.
 Use the transport changes to avoid replaying writes after an ambiguous response.
 
-The optional `protect` migration needs GnuPG session support. It removes the
-original JSON file after verifying the encrypted copy. Back up important data
-before opting into a migration. Read changes again after uncertain writes.
+The optional `protect` helper needs GnuPG session support. It leaves the
+original JSON session intact. Protect that file separately and retire it once
+you have verified the encrypted copy. Read changes again after uncertain writes.
 Resource handles and cleanup confirmations belong to one live provider instance.
